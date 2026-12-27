@@ -1,28 +1,36 @@
 # EV Charging panel
 
-After the integration is installed and Home Assistant is restarted, EV Charging appears in the sidebar at `/ev-charging`. It is a native Home Assistant panel with Overview and Schedule tabs. There is no dashboard to create, YAML to paste, or Lovelace resource to register.
+After the integration is installed and Home Assistant is restarted, EV Charging appears in the sidebar at `/ev-charging`. It is a native Home Assistant panel with Now and Plan pages. There is no dashboard to create, YAML to paste, or Lovelace resource to register.
 
 The panel discovers entities by registry and scopes them to the integration entry you select. This supports installations with multiple configured vehicles without embedding vehicle-specific entity IDs in the panel. Select another entry to view its vehicle and tariff setup.
 
-## Overview
+## Now
 
-Overview uses a dark slate and teal presentation, and also supports Home Assistant's light theme. It shows current state of charge, charging feedback and published price windows, with conditional battery, cost and price charts when forecast data is available. Charging windows are labelled with their status and price. The forecast uses the integration's cached, bounded plan data.
+Now shows the battery, target, electricity price and charger, and says in a few words what the car is doing. The chart covers the next 24 hours: forecast battery level, planned charging, the target, the ready-by time and published prices. Prices at or below your price limit are teal. Touch or point at the chart for the figures at that time. **List** gives every planned period with its times, prices and cost.
 
-Battery and cost curves start from the current reading and use configured efficiency and margin. Cost is remaining estimated grid electricity, excluding previous consumption and standing charges. Negative prices can make cost fall.
+Three cards show the cost to charge compared with starting now, when the target is reached, and whether the car is plugged in.
 
-Target modes follow selected known-price windows. Cheap top-up forecasts eligible published periods chronologically up to the car limit, without changing its live-price policy. Green strips show forecast charging; tables give exact times and prices.
+Forecasts use the integration's cached, bounded plan. The battery line starts from the current reading and uses the configured efficiency and margin. Cost is remaining estimated grid electricity, without earlier use or standing charges. "Starting now" is the same energy at the published prices from this moment, and is left out when those prices run out first. Times without a published price are marked **Prices not out yet**.
 
-Unknown periods stay blank. The battery forecast is labelled at the available horizon, which may be earlier than the deadline. Sufficient known slots can produce a provisional finish estimate; insufficient slots leave completion unknown.
+Forecasts assume the car is home and plugged in for the charging times. During Boost the chart still shows the price-based plan. When something needs attention, such as a passed ready-by time, a car limit below the target or a failed command, one message above the page says what to do.
 
-Forecasts assume the car is home and connected for the windows. Monitoring, pauses, disconnection, away, manual hold and boost are labelled. During boost the charts show the saved price-based request. Completed deadlines and satisfied flexible maintenance stay flat until the relevant request or maintenance state changes.
+## Plan
 
-## Schedule and controls
+Choose how to charge:
 
-Choose Cheap top-up, Charge by deadline or Flexible target. The schedule includes target, ready-by time, maximum cheap rate and an optional hard rate ceiling. The hard ceiling prevents deadline charging above that rate. Saving applies the request fields together; Reset drafts restores the saved request values.
+- **Ready by** (deadline) uses the cheapest times before you need the car. Tap a day, then adjust the time in half hours.
+- **No rush** (flexible) reaches the target whenever electricity is under the price limit.
+- **Cheap only** (cheap top-up) charges whenever electricity is under the price limit, up to the car's own limit.
 
-Requested charging amps are read from Tesla/Tessie and displayed without controls to change them. Change current in the vehicle integration; the plan recalculates from its updates. The integration does not change amps or the car limit.
+The target moves in steps of 5% and the price limit in steps of 0.5p. **Stick to the limit** stops "Ready by" paying more than the limit, even if the car may not be ready. For other values, use the integration's entities or its `set_request` action.
 
-Boost is a separate immediate action subject to the controller's safety checks. Automatic pause and resume, monitoring-only and automatic-control controls are shown separately from the schedule. These states affect the forecast and command behaviour as described by the integration.
+Changes appear at once and are saved together when you stop tapping, or when you leave the page. Only the settings you changed are sent. If Home Assistant refuses or does not confirm a change, the page returns to the saved value and says so.
+
+**Auto / Paused**, **Boost** and **Watch only** act immediately. Watch only (monitoring only) shows the plan without operating the charger. Requested charging amps are shown for information; the integration does not change amps or the car's limit.
+
+## Light and dark
+
+The page follows Home Assistant's light or dark theme until you use the switch at the top right. That choice is then kept in the browser, so each device can differ.
 
 ## Updates and optional Lovelace example
 

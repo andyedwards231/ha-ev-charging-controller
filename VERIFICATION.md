@@ -8,7 +8,7 @@ Command-dispatch regressions check that malformed rates stop controller-owned ta
 
 Start-feedback scenarios model Tessie's optimistic switch update followed by an old cloud report, then real charging confirmation. The transient off report must not create a manual hold; explicit Home Assistant user stops and stops after confirmed charging still do.
 
-Frontend tests use simulated entities and actions. Their coverage includes atomic saves, entry scoping, rejected requests, retained drafts, feedback, forecasts, missing metrics, completion times, escaping, unrelated-state render suppression and responsive layouts. These checks exercise frontend code in a test harness; they do not establish behaviour in a live Home Assistant browser session.
+Frontend tests use simulated entities and actions. Their coverage includes grouped saves, entry scoping, rejected and unconfirmed changes, ready-by times across a clock change, forecasts, missing readings, escaping, the saved light or dark choice, unrelated-state render suppression and layouts down to 320px. These checks exercise frontend code in a test harness; they do not establish behaviour in a live Home Assistant browser session.
 
 CI is configured to run Python and frontend tests, Hassfest and HACS validation before a release archive is built. The archive contains runtime assets and public documentation, excluding development environments, caches, tests and private configuration.
 

@@ -27,6 +27,6 @@ Initial cheap rate is 12p/kWh and planner target is 80%. Shared helpers are not 
 
 Ready-by values use Home Assistant's configured time zone. Ambiguous or nonexistent clock-change times require an explicit offset. Other modes ignore the stored deadline.
 
-The Schedule tab lets you draft one of the three modes, target, ready-by time, maximum cheap rate and hard ceiling. Saving applies the request fields together; resetting restores the saved request. Boost is a separate immediate action. Pause and resume apply to automatic control, while Monitoring only keeps the integration from issuing charging commands. The panel displays requested amps from Tesla/Tessie as read-only information; change current there for the plan to recalculate.
+The Plan page sets one of the three modes, the target, ready-by time, price limit and whether to stick to that limit. Changes save together when you stop tapping. Boost is a separate immediate action. Pause and resume apply to automatic control, while Monitoring only keeps the integration from issuing charging commands. The panel displays requested amps from Tesla/Tessie as read-only information; change current there for the plan to recalculate.
 
 No additional credentials or administrator token are required. The sidebar panel appears after installation and a Home Assistant restart. After an HACS update, restart Home Assistant and refresh the browser.

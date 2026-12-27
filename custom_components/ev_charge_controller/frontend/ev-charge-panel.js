@@ -1,64 +1,656 @@
-/* Native EV Charging panel. Uses HA's state stream; no polling or history requests. */
-const DOMAIN = 'ev_charge_controller';
-const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const numeric = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : null;
-const instant = value => value ? Date.parse(value) : NaN;
-const MODES = {
-  cheap_top_up: ['Cheap top-up', 'Charge below your price limit.', 'mdi:cash-multiple'],
-  deadline: ['Charge by deadline', 'Ready when you need it.', 'mdi:clock-outline'],
-  flexible: ['Flexible target', 'Reach a target at cheap rates.', 'mdi:bullseye-arrow'],
+/* The EV Charging screen. One element, no build step, no outside requests. */
+
+const DOMAIN = "ev_charge_controller";
+const FONT = "Figtree EV";
+const THEME_KEY = "ev-charging-theme";
+const MINUTE = 60000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const DAY_MINUTES = 1440;
+const STEP = 30;
+const DAYS_SHOWN = 6;
+const KEYS = ["status", "plan", "mode", "deadline", "target_percent", "max_cheap_rate", "hard_price_ceiling", "boost", "automatic_control", "monitoring_only", "resume"];
+const REQUEST = ["mode", "target_percent", "deadline", "max_cheap_rate", "hard_price_ceiling"];
+
+const ICONS = {
+  now: "M13 3 5 14h6l-1 7 8-11h-6Z",
+  plan: "M4 7h16v13H4ZM4 11h16M8 4v4M16 4v4",
+  menu: "M4 7h16M4 12h16M4 17h16",
+  sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4",
+  moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z",
 };
-const KEYS = ['status','plan','mode','deadline','target_percent','max_cheap_rate','hard_price_ceiling','boost','automatic_control','monitoring_only','resume'];
+const TABS = [["now", "Now"], ["plan", "Plan"]];
+const MODES = [["deadline", "Ready by"], ["flexible", "No rush"], ["cheap_top_up", "Cheap only"]];
+const ABOUT = {
+  deadline: "Uses the cheapest times before you need the car.",
+  flexible: "Reaches the target whenever electricity is under your limit.",
+  cheap_top_up: "Charges whenever electricity is under your limit, up to the car’s own limit.",
+};
+/* Statuses that mean a reading or setting is missing. Their reasons are shown in full. */
+const MISSING = new Set([
+  "Waiting for connection data", "Waiting for location data", "Waiting for switch data", "Vehicle data unavailable",
+  "Battery data unavailable", "Boost waiting for battery data", "Boost blocked by car limit", "Price unavailable",
+  "Planner unavailable", "Invalid target", "Invalid mode", "Invalid boost target",
+]);
+const BLUE = "var(--blue)";
+const CALM = "var(--calm)";
+const TEAL = "var(--teal)";
+const SHADE = "var(--shade)";
+
+/* ---------- Words and numbers ---------- */
+
+const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ESCAPES[c]);
+const has = (value) => typeof value === "number" && Number.isFinite(value);
+const number = (value) => (value === null || value === undefined || value === "" || !Number.isFinite(Number(value)) ? null : Number(value));
+const instant = (value) => (value ? number(Date.parse(value)) : null);
+const percent = (value) => (has(value) ? `${Math.round(value)}%` : "–");
+const kilowatts = (value) => (has(value) ? `${value ? value.toFixed(1) : 0} kW` : "–");
+
+/** 6.94 → "6.9p". Prices arrive in pence. */
+function pence(value) {
+  if (!has(value)) return "–";
+  const rounded = Math.round(value * 10) / 10 || 0;
+  return `${rounded < 0 ? "−" : ""}${Math.abs(rounded)}p`;
+}
+
+function pounds(value) {
+  if (!has(value)) return "–";
+  const text = Math.abs(value).toFixed(2);
+  return `${value < 0 && text !== "0.00" ? "−" : ""}£${text}`;
+}
+
+/** Milliseconds → "3h 15m". */
+function duration(length) {
+  const total = Math.round(length / MINUTE);
+  const [h, m] = [Math.floor(total / 60), total % 60];
+  if (!h) return `${m}m`;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
+const formats = new Map();
+function format(zone, options) {
+  const key = zone + JSON.stringify(options);
+  if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat("en-GB", { timeZone: zone, ...options }));
+  return formats.get(key);
+}
+const two = (value) => String(value).padStart(2, "0");
+const clock = (t, zone) => format(zone, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
+
+/** The date and minute of the day that a clock in the home's time zone shows. */
+function wall(t, zone) {
+  const parts = Object.fromEntries(format(zone, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .formatToParts(t).map((part) => [part.type, part.value]));
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, minute: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+
+/** The moment a clock in the home's time zone shows this date and minute. */
+function moment(date, minute, zone) {
+  const wanted = Date.parse(`${date}T00:00:00Z`) + minute * MINUTE;
+  let t = wanted;
+  for (let i = 0; i < 2; i += 1) {
+    const shown = wall(t, zone);
+    t += wanted - (Date.parse(`${shown.date}T00:00:00Z`) + shown.minute * MINUTE);
+  }
+  return t;
+}
+const addDays = (date, days) => new Date(Date.parse(`${date}T12:00:00Z`) + days * DAY).toISOString().slice(0, 10);
+/** "2026-01-14" → "Wednesday 14 January", or whatever parts are asked for. */
+const dateText = (date, options = { weekday: "long", day: "numeric", month: "long" }) =>
+  format("UTC", options).format(Date.parse(`${date}T12:00:00Z`)).replace(",", "");
+const minuteText = (minute) => `${two(Math.floor(minute / 60))}:${two(minute % 60)}`;
+
+/* ---------- What is on the screen ---------- */
+
+function intervals(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 400)
+    .map((item) => ({ start: instant(item?.start), end: instant(item?.end), price: number(item?.price_pence), energy: number(item?.grid_energy_kwh) }))
+    .filter((item) => has(item.start) && has(item.end) && item.end > item.start && has(item.price))
+    .sort((a, b) => a.start - b.start);
+}
+
+/** Join charging slots that follow straight on from each other. */
+function joined(slots) {
+  const periods = [];
+  for (const slot of slots) {
+    const cost = has(slot.energy) ? slot.energy * slot.price / 100 : null;
+    const last = periods.at(-1);
+    if (last && slot.start - last.end < 1000) {
+      last.end = slot.end;
+      last.cost = has(last.cost) && has(cost) ? last.cost + cost : null;
+      last.low = Math.min(last.low, slot.price);
+      last.high = Math.max(last.high, slot.price);
+    } else {
+      periods.push({ start: slot.start, end: slot.end, cost, low: slot.price, high: slot.price });
+    }
+  }
+  return periods;
+}
+
+/** Everything the page shows, from Home Assistant's states and any taps not confirmed yet. */
+function readData(state, changes, zone, now) {
+  const status = state("status")?.attributes ?? {};
+  const plan = state("plan")?.attributes ?? {};
+  const on = (key) => changes[key] ?? (state(key)?.state === "on");
+  const mode = changes.mode ?? state("mode")?.state;
+  const deadline = changes.deadline ? moment(changes.deadline.slice(0, 10), Number(changes.deadline.slice(11, 13)) * 60 + Number(changes.deadline.slice(14, 16)), zone)
+    : instant(state("deadline")?.state);
+  const limit = number(status.car_limit);
+  const target = changes.target_percent ?? number(state("target_percent")?.state);
+  const slots = intervals(plan.forecast_schedule).filter((slot) => slot.end > now);
+  return {
+    zone, now, mode, deadline, target, slots,
+    today: wall(now, zone).date,
+    goal: mode === "cheap_top_up" ? limit : target,
+    rate: changes.max_cheap_rate ?? number(state("max_cheap_rate")?.state),
+    ceiling: on("hard_price_ceiling"), auto: on("automatic_control"), boost: on("boost"), watch: on("monitoring_only"),
+    status: String(state("status")?.state ?? "").replace(/^Monitoring: /, ""),
+    reason: String(status.reason ?? "").split(" Price coverage: ")[0].replace(/^Monitoring only; (no command|would \w+): /, ""),
+    soc: number(status.soc), limit, amps: number(status.current_amps), power: number(status.power_kw),
+    price: status.price_valid ? number(status.price_pence) : null,
+    charging: status.observed_charging ?? null, connected: status.connected ?? null, home: status.home ?? null,
+    managed: status.managed_tariff !== false, held: instant(status.manual_hold_until),
+    periods: joined(slots),
+    rates: intervals(plan.rates).filter((slot) => slot.end > now),
+    series: (Array.isArray(plan.forecast_series) ? plan.forecast_series : []).slice(0, 400)
+      .map((point) => [instant(point?.time), number(point?.soc)]).filter(([t, soc]) => has(t) && has(soc)).sort((a, b) => a[0] - b[0]),
+    reach: number(plan.forecast_soc), cost: number(plan.forecast_cost), energy: number(plan.forecast_grid_energy_kwh),
+    short: number(plan.forecast_shortfall_kwh), done: instant(plan.forecast_completion),
+    basis: String(plan.forecast_basis ?? ""), early: plan.rates_complete === false,
+  };
+}
+
+/** The forecast battery level at a moment, between the points it is given at. */
+function levelAt(series, t) {
+  if (!series.length) return null;
+  if (t <= series[0][0]) return series[0][1];
+  for (let i = 1; i < series.length; i += 1) {
+    const [[a, from], [b, to]] = [series[i - 1], series[i]];
+    if (t <= b) return b === a ? to : from + (to - from) * (t - a) / (b - a);
+  }
+  return series.at(-1)[1];
+}
+
+/** What the same energy would cost if charging started now, or null when prices run out first. */
+function costFromNow({ rates, energy, power, now }) {
+  if (!has(energy) || !(power > 0)) return null;
+  let [left, cost, at] = [energy, 0, now];
+  for (const slot of rates) {
+    if (left <= 1e-6) break;
+    if (slot.start - at > 1000) return null;
+    const used = Math.min(left, Math.max(0, slot.end - at) / HOUR * power);
+    cost += used * slot.price / 100;
+    left -= used;
+    at = slot.end;
+  }
+  return left <= 1e-6 ? cost : null;
+}
+
+const when = (t, { zone, today }) => {
+  const { date } = wall(t, zone);
+  const day = date === today ? "" : date < addDays(today, 7) && date > today ? `${dateText(date, { weekday: "short" })} ` : `${dateText(date, { day: "numeric", month: "short" })} `;
+  return day + clock(t, zone);
+};
+const reached = (data) => has(data.soc) && has(data.goal) && data.soc >= data.goal;
+const overdue = (data) => data.mode === "deadline" && !reached(data) && !(data.deadline > data.now);
+/** A finished request stays finished, even if the battery drops, until it is set again. */
+const finished = (data) => data.mode === "deadline" && has(data.soc) && !reached(data) && data.basis.startsWith("The deadline request is complete");
+
+/** What the car is doing, in a few words. */
+function statusText(data) {
+  if (data.connected === false) return "Unplugged";
+  if (data.home === false) return "Away from home";
+  if (data.boost) return data.charging ? "Boosting" : data.watch ? "Not charging" : "Boost starting";
+  if (data.held > data.now) return `${data.charging ? "Started" : "Stopped"} by hand until ${when(data.held, data)}`;
+  if (data.charging) return "Charging now";
+  if (!data.auto) return "Paused";
+  if (!data.managed) return "Off for this tariff";
+  if (data.status === "Command failed") return "Not charging";
+  if (data.status === "Charging requested") return "Starting";
+  if (data.status === "Stop requested") return "Stopping";
+  if (reached(data)) return `Charged to ${percent(data.soc)}`;
+  const next = data.periods[0];
+  if (!next) return "Nothing planned";
+  const verb = data.watch ? "Would charge" : "Charging";
+  return next.start <= data.now ? `${verb} soon` : `${verb} at ${when(next.start, data)}`;
+}
+
+/* ---------- Drawing helpers ---------- */
+
+const pct = (share) => `${(share * 100).toFixed(2)}%`;
+const icon = (path) =>
+  `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"></path></svg>`;
+const swatch = (color, tall = true) => `<i style="background:${color}${tall ? ";height:14px" : ""}"></i>`;
+const read = (name, value, { first = false, color = "" } = {}) =>
+  `<div><span>${color ? swatch(color, false) : ""}${name}</span><b${first ? ' class="first"' : ""}>${value}</b></div>`;
+const choose = (label, action, options, chosen, disabled = false) =>
+  `<div class="seg" role="group" aria-label="${label}">${options.map(([value, name]) =>
+    `<button data-do="${action}" data-value="${value}" aria-pressed="${String(value) === String(chosen)}" ${disabled ? "disabled" : ""}>${name}</button>`).join("")}</div>`;
+const nudge = (action, label, sign, by, disabled = false) =>
+  `<button class="sq" aria-label="${label}" data-do="${action}" data-by="${by}" ${disabled ? "disabled" : ""}>${sign}</button>`;
+const toggle = (key, label, on, disabled) =>
+  `<button class="sw" role="switch" aria-checked="${on}" aria-label="${label}" data-do="toggle" data-value="${key}" ${disabled ? "disabled" : ""}><i><i></i></i></button>`;
+/** Two amounts as bars, on one scale. */
+function bars(rows) {
+  const most = Math.max(...rows.map((row) => (has(row.value) ? row.value : 0)));
+  return `<div class="bars">${rows.map(({ name, value, text, color }) =>
+    `<span>${name}</span><span>${has(value) ? `<i style="width:${pct(most > 0 ? Math.max(0, value) / most : 0)};background:${color}"></i>` : ""}</span><strong>${text}</strong>`).join("")}</div>`;
+}
+const figure = (value, note = "") => `<div class="fig"><b>${value}</b>${note ? `<span class="q">${note}</span>` : ""}</div>`;
+const tipAt = (share, lines) => {
+  const [first, ...rest] = lines.filter(Boolean);
+  return `<div class="tip" style="left:${pct(share)};transform:${share > 0.6 ? "translateX(calc(-100% - 10px))" : "translateX(10px)"}"><b>${first}</b>${rest.map((line) => `<span>${line}</span>`).join("")}</div>`;
+};
+const scale = (ticks, lane = false) =>
+  `<div class="scale${lane ? " lane" : ""}">${ticks.map(([top, text]) => `<span style="top:${pct(top)}">${text}</span>`).join("")}</div>`;
+const box = (a, b, top, bottom) => `M${a.toFixed(1)} ${top.toFixed(1)}H${b.toFixed(1)}V${bottom.toFixed(1)}H${a.toFixed(1)}Z`;
+
+/* ---------- Top of the page ---------- */
+
+function topView(data, ui) {
+  const mode = ui.dark ? "light" : "dark";
+  const controls = !data ? "" : `
+    ${choose("Automatic charging", "auto", [["true", "Auto"], ["false", "Paused"]], data.auto, !ui.can("automatic_control"))}
+    <button class="boost${data.boost ? " on" : ""}" data-do="toggle" data-value="boost" ${!ui.can("boost") || (data.connected === false && !data.boost) ? "disabled" : ""}>${
+      data.boost ? `<span>Stop boost</span>${has(data.limit) ? `<small>to ${percent(data.limit)}</small>` : ""}` : "Boost"}</button>`;
+  return `${ui.groups.length > 1 ? `<label class="which"><span class="q">Car</span><select data-controller>${ui.groups.map(({ id, name }) =>
+    `<option value="${esc(id)}" ${id === ui.selected ? "selected" : ""}>${esc(name)}</option>`).join("")}</select></label>` : ""}
+  <div class="top">
+    ${ui.menuButton ? `<button class="menu" data-do="sidebar" aria-label="Menu">${icon(ICONS.menu)}</button>` : ""}
+    <div class="tabs">${choose("Pages", "tab", TABS, ui.tab)}</div>
+    <div class="controls">${controls}
+      <button class="theme" data-do="theme" aria-label="Switch to ${mode} mode" title="Switch to ${mode} mode">${icon(ui.dark ? ICONS.sun : ICONS.moon)}</button></div>
+  </div>`;
+}
+
+/** The one thing worth saying above the page, if there is one. */
+function messageView(data, ui) {
+  const note = (title, text, button = "") => `<div class="card note" role="status"><div><strong>${title}</strong>${text}</div>${button}</div>`;
+  if (data.status === "Command failed") {
+    return `<div class="card alert" role="alert"><div><strong>The car didn’t respond</strong>${esc(data.reason)}</div><button class="fix" data-do="resume" ${ui.can("resume") ? "" : "disabled"}>Try again</button></div>`;
+  }
+  if (MISSING.has(data.status)) return note(esc(data.status), esc(data.reason));
+  if (data.watch) return note("Watching only", "The plan is shown, but charging is never switched on or off, even by Boost.", '<button class="soft" data-do="toggle" data-value="monitoring_only">Turn off</button>');
+  if (data.boost) return "";
+  if (!data.managed) return note("Off for this tariff", esc(data.reason));
+  if (overdue(data)) {
+    return note("Choose when you next need the car", has(data.deadline) ? `The last ready-by time was ${dateText(wall(data.deadline, data.zone).date, { day: "numeric", month: "long" })}, so nothing is planned.` : "Nothing is planned until you do.",
+      ui.tab === "plan" ? "" : '<button class="soft" data-do="tab" data-value="plan">Set a time</button>');
+  }
+  if (finished(data)) return note("The last charge is finished", "Nothing more is planned until you ask for another.", '<button class="soft" data-do="again">Plan another</button>');
+  if (data.mode !== "cheap_top_up" && has(data.limit) && data.target > data.limit) {
+    return note(`The car stops at ${percent(data.limit)}`, "That limit is set in the car’s own app. Raise it there, or lower your target.");
+  }
+  if (data.short > 0.05 && has(data.reach)) {
+    const title = `Planned to ${percent(data.reach)} so far`;
+    if (data.early) return note(title, "The rest is added when more prices come out.");
+    if (data.mode === "deadline") return note(title, data.ceiling ? "Not enough electricity is under your price limit. Raise the limit or lower the target." : "There isn’t time to reach the target. Allow longer or lower it.");
+    if (data.mode === "flexible") return note(title, "More is added when prices drop under your limit.");
+  }
+  return "";
+}
+
+/* ---------- Now ---------- */
+
+function hourMarks(start, end, zone) {
+  const marks = ['<span class="ink" style="left:0">Now</span>'];
+  for (let t = Math.ceil(start / (HOUR / 2)) * (HOUR / 2); t < end; t += HOUR / 2) {
+    const [text, at] = [clock(t, zone), (t - start) / (end - start)];
+    const hour = Number(text.slice(0, 2));
+    if (!text.endsWith(":00") || hour % 3 || at < 0.055 || at > 0.97) continue;
+    marks.push(`<span class="${hour % 6 || at < 0.16 ? "minor" : ""}" style="left:${pct(at)};transform:translateX(-50%)">${text}</span>`);
+  }
+  return marks.join("");
+}
+
+function chargeChart(data, hover) {
+  const { now: start, zone, periods, rates, series, goal } = data;
+  const end = start + DAY;
+  const share = (t) => Math.max(0, Math.min(1, (t - start) / DAY));
+  const X = (t) => share(t) * 1000;
+  const y = (value) => (108 - value) / 108;
+  const ticks = [100, 75, 50, 25];
+  const inside = rates.filter((slot) => slot.start < end);
+  const known = Math.min(end, rates.at(-1)?.end ?? start);
+  const last = Math.min(end, series.at(-1)[0]);
+  const points = [start, ...series.map(([t]) => t).filter((t) => t > start && t < last), Math.max(start, last)];
+  const line = points.map((t, i) => `${i ? "L" : "M"}${X(t).toFixed(1)} ${(y(levelAt(series, t)) * 300).toFixed(1)}`).join("");
+  const shown = periods.filter((p) => p.start < end);
+  const [most, least] = [Math.max(1, ...inside.map((s) => s.price)), Math.min(0, ...inside.map((s) => s.price))];
+  const level = (price) => 7 + (most - price) / (most - least) * 65;
+  const lane = (cheap) => inside.filter((s) => (has(data.rate) && s.price <= data.rate) === cheap)
+    .map((s) => box(X(s.start), X(s.end), Math.min(level(Math.max(s.price, 0)), level(0) - 2), Math.max(level(Math.min(s.price, 0)), level(0)))).join("");
+  const range = (p) => `${clock(p.start, zone)}–${clock(p.end, zone)}`;
+  const labels = shown.filter((p) => share(p.end) - share(p.start) >= 0.13)
+    .map((p) => `<span class="tag${share(p.end) - share(p.start) < 0.3 ? " long" : ""}" style="left:${pct(share(p.start))};${goal > 90 ? "bottom:34px" : "top:10px"}">${range(p)}</span>`).join("");
+  const by = data.mode === "deadline" && data.deadline > start && data.deadline < end ? share(data.deadline) : null;
+  let tip = "";
+  if (hover !== null) {
+    const t = start + hover * DAY;
+    const slot = inside.find((s) => s.start <= t && t < s.end);
+    tip = `<div class="cursor" style="left:${pct(hover)};bottom:-88px"></div>${tipAt(hover, [
+      clock(t, zone), t <= last && `Battery ${percent(levelAt(series, t))}`, slot ? `Electricity ${pence(slot.price)}` : "Prices not out yet",
+      shown.some((p) => p.start <= t && t < p.end) && "Charging"])}`;
+  }
+  return `<div class="chart">
+    ${scale(ticks.map((value) => [y(value), `${value}%`]))}
+    <div class="plot" data-plot><svg viewBox="0 0 1000 300" preserveAspectRatio="none" role="img" aria-label="Battery from ${percent(data.soc)} to ${percent(data.reach)}. ${shown.length ? `Charging ${shown.map(range).join(", ")}.` : "No charging planned."}">
+      <path d="${shown.map((p) => box(X(p.start), Math.max(X(p.end), X(p.start) + 2), 0, 300)).join("")}" fill="${SHADE}"></path>
+      <path d="${ticks.map((value) => `M0 ${(y(value) * 300).toFixed(1)}H1000`).join("")}" class="grid"></path>
+      <path d="${has(goal) ? `M0 ${(y(goal) * 300).toFixed(1)}H${by === null ? 1000 : (by * 1000).toFixed(1)}` : ""}" class="dash"></path>
+      <path d="${by === null ? "" : `M${(by * 1000).toFixed(1)} 0V300`}" class="by-line"></path>
+      <path d="${line}" class="line" stroke="${BLUE}"></path></svg>
+      ${labels}${has(goal) ? `<span class="tag ink${goal > 90 ? " long" : ""}" style="left:0;top:calc(${pct(y(goal))} + ${goal > 90 ? 8 : -26}px)">${data.mode === "cheap_top_up" ? "Car’s limit" : "Target"} ${percent(goal)}</span>` : ""}
+      ${by === null ? "" : `<span class="tag ink" style="${by > 0.55 ? `right:calc(${pct(1 - by)} + 8px)` : `left:${pct(by)}`};bottom:10px">Ready by ${clock(data.deadline, zone)}</span>`}${tip}</div>
+    ${scale(inside.length ? [[level(most) / 72, pence(Math.round(most))], [Math.min(0.9, level(0) / 72), "0p"]] : [], true)}
+    <div class="lane"><svg viewBox="0 0 1000 72" preserveAspectRatio="none" role="img" aria-label="Electricity price${inside.length ? `, ${pence(Math.min(...inside.map((s) => s.price)))} to ${pence(Math.max(...inside.map((s) => s.price)))}` : ""}">
+      <path d="${lane(false)}" fill="var(--price)"></path><path d="${lane(true)}" fill="${TEAL}"></path></svg>
+      ${share(known) < 0.75 ? `<span class="tag soon" style="left:${pct(share(known))}">Prices not out yet</span>` : ""}</div>
+    <span></span><div class="hours">${hourMarks(start, end, zone)}</div>
+  </div>`;
+}
+
+function listView(data) {
+  if (!data.periods.length) return '<div class="list"><div><span class="q">No charging planned.</span></div></div>';
+  return `<div class="list">${data.periods.map((p) => {
+    const [low, high] = [pence(p.low), pence(p.high)];
+    return `<div><div><b>${when(p.start, data)} – ${clock(p.end, data.zone)}</b><span class="q">${percent(levelAt(data.series, p.start))} to ${percent(levelAt(data.series, p.end))}, at ${low === high ? low : `${low}–${high}`}</span></div><strong>${duration(p.end - p.start)}</strong><em>${pounds(p.cost)}</em></div>`;
+  }).join("")}</div>`;
+}
+
+const targetNudges = (data, ui) => {
+  const off = !ui.can("target_percent") || !has(data.target);
+  return nudge("target", "Lower target", "−", -5, off || data.target <= 5) + nudge("target", "Raise target", "+", 5, off || data.target >= 100);
+};
+
+function nowView(data, ui) {
+  const cheap = data.mode === "cheap_top_up";
+  const full = !(data.short > 0.05);
+  const target = `<div><span>${cheap ? "Car’s limit" : "Target"}</span><div class="set"><b class="aim">${percent(data.goal)}</b>${cheap ? "" : targetNudges(data, ui)}</div></div>`;
+  const label = data.boost ? "Charging, without boost" : data.connected === false ? "Charging, if plugged in" : data.home === false ? "Charging, if at home" : !data.auto || !data.managed ? "Charging, if on Auto" : "Charging";
+  const planned = data.periods.length > 0;
+  const other = planned && full ? costFromNow(data) : null;
+  const spare = full && data.mode === "deadline" && has(data.done) ? data.deadline - data.done : 0;
+  const arrival = reached(data) ? "Reached" : !full || !has(data.done) ? percent(data.reach) : when(data.done, data);
+  const place = data.home === false ? "Away" : data.connected === false ? "Unplugged" : data.connected ? "Plugged in" : "–";
+  const body = ui.view === "list" ? listView(data) : data.series.length ? chargeChart(data, ui.hover)
+    : `<div class="empty tall" role="status">${esc(data.basis || "Waiting for the first plan.")}</div>`;
+  return `<div class="card big">
+    <div class="row head"><div class="reads">${read("Battery", percent(data.soc), { first: true, color: BLUE })}${target}${read("Electricity", pence(data.price))}${read("Charger", data.charging === null ? "–" : kilowatts(data.charging ? data.power : 0))}</div>
+      <div class="side"><div class="status" role="status">${data.charging ? swatch("var(--active)") : ""}${statusText(data)}${data.held > data.now && !data.boost ? `<button class="soft" data-do="resume" ${ui.can("resume") ? "" : "disabled"}>Resume</button>` : ""}</div>${choose("Show as", "view", [["chart", "Chart"], ["list", "List"]], ui.view)}</div></div>
+    <div class="row"><strong class="lead">${ui.view === "list" ? "Planned charging" : "Next 24 hours"}</strong>${ui.view === "chart" && data.series.length ? `<div class="key"><span>${swatch(SHADE)}${label}</span>${has(data.rate) ? `<span>${swatch(TEAL)}${pence(data.rate)} or less</span>` : ""}</div>` : ""}</div>
+    ${body}</div>
+  <div class="cards">
+    <div class="card"><div class="q">Cost to charge</div>${figure(planned ? pounds(data.cost) : "–", planned ? `for ${Math.round(data.energy)} kWh` : "nothing planned")}${has(other) ? bars([
+      { name: "This plan", value: data.cost, text: pounds(data.cost), color: BLUE },
+      { name: "Starting now", value: other, text: pounds(other), color: CALM }]) : ""}</div>
+    <div class="card"><div class="q">${reached(data) || (full && has(data.done)) ? `Reaches ${percent(data.goal)}` : "Planned so far"}</div>${figure(arrival, !reached(data) && spare >= MINUTE ? `${duration(spare)} to spare` : "")}${has(data.soc) && has(data.reach) ? bars([
+      { name: "Now", value: data.soc, text: percent(data.soc), color: CALM },
+      { name: "Planned", value: data.reach, text: percent(data.reach), color: BLUE }]) : ""}</div>
+    <div class="card"><div class="q">Car</div>${figure(place)}<dl class="facts"><div><dt>Charging speed</dt><dd>${has(data.amps) ? `${Math.round(data.amps)} A, ` : ""}${kilowatts(data.power)}</dd></div><div><dt>Car’s limit</dt><dd>${percent(data.limit)}</dd></div></dl></div>
+  </div>`;
+}
+
+/* ---------- Plan ---------- */
+
+/** A ready-by time moved by half-hour steps, or null when that is already past. */
+function laterBy(data, by) {
+  const { date, minute } = wall(data.deadline, data.zone);
+  const next = by > 0 ? Math.floor(minute / STEP) * STEP + STEP : Math.ceil(minute / STEP) * STEP - STEP;
+  return ready(addDays(date, Math.floor(next / DAY_MINUTES)), (next + DAY_MINUTES) % DAY_MINUTES, data);
+}
+
+/** The same ready-by time on another day. Today, that may have to be later. */
+function onDay(data, date) {
+  const minute = has(data.deadline) ? wall(data.deadline, data.zone).minute : 8 * 60;
+  const now = wall(data.now, data.zone).minute;
+  return ready(date, minute, data) ?? ready(date, Math.min(DAY_MINUTES - STEP, Math.ceil((now + 60) / STEP) * STEP), data);
+}
+
+function ready(date, minute, { now, zone }) {
+  return moment(date, minute, zone) > now ? `${date}T${minuteText(minute)}` : null;
+}
+
+function planView(data, ui) {
+  const { zone, now, today } = data;
+  const dated = data.mode === "deadline";
+  const chosen = dated && data.deadline > now ? wall(data.deadline, zone) : null;
+  const locked = !ui.can("mode");
+  const place = (minute) => pct(minute / DAY_MINUTES);
+  const known = data.rates.at(-1)?.end ?? now;
+  /** The part of a stretch of time that falls on one day, in minutes of that day. */
+  const onRow = (from, to, start, end) => {
+    if (to <= start || from >= end) return null;
+    return [from <= start ? 0 : wall(from, zone).minute, to >= end ? DAY_MINUTES : wall(to, zone).minute];
+  };
+  const rows = Array.from({ length: DAYS_SHOWN }, (_, i) => addDays(today, i)).map((date) => {
+    const [start, end] = [moment(date, 0, zone), moment(addDays(date, 1), 0, zone)];
+    const cheap = data.rates.filter((slot) => has(data.rate) && slot.price <= data.rate).map((slot) => onRow(slot.start, slot.end, start, end)).filter(Boolean)
+      .map(([a, b]) => `<i style="left:${place(a)};width:calc(${place(b - a)} + 1px)"></i>`).join("");
+    const blocks = data.periods.map((p) => ({ p, part: onRow(p.start, p.end, start, end) })).filter(({ part }) => part)
+      .map(({ part: [a, b] }) => `<span style="left:${place(a)};width:${place(b - a)}"><em class="long">${b - a >= 150 ? `${minuteText(a)}–${minuteText(b % DAY_MINUTES)}` : ""}</em></span>`).join("");
+    const isToday = date === today;
+    const isChosen = chosen?.date === date;
+    const full = dateText(date);
+    const off = locked || !dated || !onDay(data, date) ? "disabled" : "";
+    return `<div class="day"><button class="name" data-do="day" data-value="${date}" tabindex="-1" aria-hidden="true" ${off}>${isToday ? "Today" : dateText(date, { weekday: "short" })} <span class="long">${isToday ? "" : dateText(date, { day: "numeric" })}</span></button>
+      <button class="l24" data-do="day" data-value="${date}" aria-pressed="${isChosen}" aria-label="${dated ? `Ready by ${full}` : full}" ${off}>${isToday ? `<span class="past" style="width:${place(wall(now, zone).minute)}"></span>` : ""}${cheap}${
+        start >= known ? `<span class="none"${isChosen && chosen.minute < DAY_MINUTES / 2 ? ` style="left:calc(${place(chosen.minute)} + 14px)"` : ""}>Prices not out yet</span>` : ""}${blocks}${isChosen ? `<span class="by" style="left:${place(chosen.minute)}"></span>` : ""}</button></div>`;
+  }).join("");
+  const edge = !chosen ? '<span class="q">Tap the day you next need the car.</span>'
+    : `<div class="edge"><span class="q">Ready by</span>${nudge("by", "Earlier", "−", -1, locked || !laterBy(data, -1))}<b>${minuteText(chosen.minute)}</b>${nudge("by", "Later", "+", 1, locked)}</div>`;
+  const summary = reached(data) ? `Charged to ${percent(data.soc)}` : data.periods.length ? `Reaches ${percent(data.reach)} at ${when(data.periods.at(-1).end, data)}` : "Nothing planned";
+  const noRate = !ui.can("max_cheap_rate") || !has(data.rate);
+  return `<div class="card wk">
+    <div class="mode">${choose("How to charge", "mode", MODES, data.mode, locked)}<span class="q">${ABOUT[data.mode] ?? ""}</span></div>
+    <div class="day" aria-hidden="true"><span class="name"></span><div class="ruler"><span style="left:0">00</span><span class="mid" style="left:25%">06</span><span class="mid" style="left:50%">12</span><span class="mid" style="left:75%">18</span><span style="right:0">24</span></div></div>
+    ${rows}
+    <div class="edit"><strong>${!dated ? summary : chosen ? dateText(chosen.date) : "No day chosen"}</strong>${dated ? edge : ""}
+      <div class="key last"><span>${swatch("var(--fill)")}Charging</span>${has(data.rate) ? `<span>${swatch("var(--cheap-key)")}${pence(data.rate)} or less</span>` : ""}</div></div>
+  </div>
+  <div class="four">
+    ${data.mode === "cheap_top_up" ? `<div class="card temp"><span class="q">Charge to</span><b>${percent(data.limit)}</b><div class="read-only q">The car’s own limit</div><span class="q sm">Change it in the car’s app</span></div>`
+      : `<div class="card temp"><span class="q">Charge to</span><b>${percent(data.target)}</b><div class="set">${targetNudges(data, ui)}</div><span class="q sm">Now ${percent(data.soc)}, car’s limit ${percent(data.limit)}</span></div>`}
+    <div class="card temp"><span class="q">Price limit</span><b>${pence(data.rate)}</b><div class="set">${nudge("rate", "Lower price limit", "−", -0.5, noRate || data.rate <= -100)}${nudge("rate", "Raise price limit", "+", 0.5, noRate || data.rate >= 200)}</div><span class="q sm">${!dated || data.ceiling ? "Never charges above this" : "Shows what counts as cheap"}</span></div>
+    ${dated ? `<div class="card temp"><span class="q">Stick to the limit</span><b>${data.ceiling ? "Always" : "If possible"}</b><div class="set">${toggle("hard_price_ceiling", "Never charge above the price limit", data.ceiling, !ui.can("hard_price_ceiling"))}</div><span class="q sm">${data.ceiling ? "May not be ready in time" : "Pays more if needed to be ready"}</span></div>`
+      : `<div class="card temp"><span class="q">Charging speed</span><b>${has(data.amps) ? `${Math.round(data.amps)} A` : "–"}</b><div class="read-only q">${kilowatts(data.power)}</div><span class="q sm">Change it in the car’s app</span></div>`}
+    <div class="card temp"><span class="q">Watch only</span><b>${data.watch ? "On" : "Off"}</b><div class="set">${toggle("monitoring_only", "Watch only", data.watch, !ui.can("monitoring_only"))}</div><span class="q sm">Shows the plan without charging</span></div>
+  </div>`;
+}
+
+/* ---------- The page ---------- */
+
+function pageView(data, ui) {
+  return `<div class="page">${topView(data, ui)}
+    ${data ? messageView(data, ui) + (ui.tab === "plan" ? planView : nowView)(data, ui)
+      : `<div class="card empty tall" role="status"><div><strong class="lead">${esc(ui.waiting[0])}</strong><br>${esc(ui.waiting[1])}</div>${ui.waiting[2] ? '<button class="soft" data-do="retry">Try again</button>' : ""}</div>`}
+    ${ui.problem ? `<div class="toast" role="alert">${esc(ui.problem)}</div>` : ""}
+    <nav class="foot" aria-label="Pages">${TABS.map(([key, name]) => `<button data-do="tab" data-value="${key}" aria-pressed="${key === ui.tab}">${icon(ICONS[key])}${name}</button>`).join("")}</nav>
+  </div>`;
+}
+
+/* ---------- Style ---------- */
+
+const inset = (side) => `var(--safe-area-inset-${side},env(safe-area-inset-${side},0px))`;
 const STYLE = `
-:host{display:block;min-height:100%;color:var(--ev-text);background:var(--ev-bg);font-family:var(--ha-font-family-body,Roboto,Arial,sans-serif);--ev-bg:#0d1b26;--ev-surface:#102330;--ev-text:#edf3fa;--ev-muted:#b2c7db;--ev-line:#294353;--ev-input:#102331;--ev-accent:#17c5e7;--ev-green:#30dbb0;--ev-amber:#ffb631;--ev-error:#ff9393;--ev-button-text:#062432;color-scheme:dark}
-:host([theme=light]){--ev-bg:#f6f8fa;--ev-surface:#fff;--ev-text:#172d3d;--ev-muted:#526a7c;--ev-line:#cbd8e1;--ev-input:#f7fafc;--ev-accent:#007c98;--ev-green:#087f66;--ev-amber:#946000;--ev-error:#bb3434;--ev-button-text:#fff;color-scheme:light}
-*{box-sizing:border-box}button,input,select{font:inherit}button,input,select,summary{outline-offset:4px}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--ev-accent)}button{min-height:42px;cursor:pointer;color:var(--ev-text);border:1px solid var(--ev-line);background:transparent;border-radius:6px;padding:10px 16px;font-size:14px;font-weight:600}button:hover{background:color-mix(in srgb,var(--ev-accent) 7%,transparent)}button:disabled{opacity:.5;cursor:default}.primary{background:var(--ev-accent);border-color:var(--ev-accent);color:var(--ev-button-text)}.primary:hover{background:color-mix(in srgb,var(--ev-accent) 85%,white)}.quiet{border:0;padding:5px 0;min-height:32px;color:var(--ev-accent)}ha-icon{--mdc-icon-size:22px;width:22px;height:22px;flex-shrink:0}.shell-header{padding:18px 24px 0;border-bottom:1px solid var(--ev-line);display:grid;grid-template-columns:1fr auto;gap:3px 20px}.heading{display:flex;gap:14px;align-items:center}.heading h1{font-size:25px;letter-spacing:-.6px;margin:0 0 3px;line-height:1.2}.vehicle{font-size:14px;font-weight:600;line-height:1.2}.vehicle-select{display:flex;align-items:center;gap:10px}.vehicle-select select{max-width:260px;background:var(--ev-bg);color:var(--ev-text);border:1px solid var(--ev-line);border-radius:4px;padding:6px;font-size:14px}.menu{display:none;padding:8px;min-width:42px}.clock{color:var(--ev-muted);font-size:13px;align-self:start;padding-top:3px;text-align:right}.tabs{grid-column:1/-1;display:flex;gap:12px;padding-bottom:10px}.tabs button{font-weight:500;padding:8px 20px;min-width:105px;min-height:38px}.tabs button[aria-selected=true]{color:var(--ev-accent);border-color:var(--ev-accent);background:color-mix(in srgb,var(--ev-accent) 4%,transparent)}main{max-width:1510px;margin:auto;padding:22px 22px 18px}h2{font-size:22px;line-height:1.3;margin:0 0 6px;letter-spacing:-.25px}h3{font-size:17px;margin:0 0 6px}p{margin:0;line-height:1.5}.muted,.helper{color:var(--ev-muted)}.helper{font-size:13px;line-height:1.45}.surface{border:1px solid var(--ev-line);background:var(--ev-surface);border-radius:9px;padding:20px;min-width:0}.overview-grid{display:grid;grid-template-columns:minmax(300px,1fr) minmax(0,1.8fr);gap:22px;align-items:start}.outlook{padding:6px 16px 0}.outlook>.helper{margin-bottom:16px}.outlook .journey{margin-top:16px;margin-bottom:14px}.outlook .journey-item{padding-bottom:18px}.outlook .journey-item:last-child{padding-bottom:0}.outlook .facts{margin-top:16px}.journey{margin:22px 0 18px;padding-left:19px;border-left:2px solid var(--ev-line)}.journey-item{position:relative;padding:0 0 22px 15px}.journey-item:last-child{padding-bottom:0}.journey-item::before{content:'';position:absolute;left:-27px;top:7px;width:15px;height:15px;border-radius:50%;background:var(--ev-accent);border:2px solid var(--ev-bg)}.journey-item.target::before{background:var(--ev-bg);border:2px dashed var(--ev-muted)}.journey-item .value{font-size:37px;line-height:1.08;letter-spacing:-1px;font-weight:600;margin-bottom:5px}.journey-item.target .value{font-size:29px}.journey-item .label{font-size:14px;line-height:1.4}.notice{border:1px solid var(--ev-amber);border-radius:7px;padding:12px 14px;display:flex;align-items:start;gap:10px;font-size:13px;line-height:1.5;color:var(--ev-amber);background:color-mix(in srgb,var(--ev-amber) 4%,transparent);margin:14px 0}.notice ha-icon{--mdc-icon-size:19px;width:19px;height:19px;margin-top:1px}.notice strong{display:block;font-weight:650}.notice.error{color:var(--ev-error);border-color:var(--ev-error)}.facts{margin:20px 0 14px}.fact{display:flex;align-items:baseline;justify-content:space-between;gap:18px;font-size:14px;line-height:1.45;margin:10px 0}.fact dt{color:var(--ev-muted)}.fact dd{margin:0;font-weight:600;text-align:right}.activity{border-top:1px solid var(--ev-line);padding:16px 0 0;margin-top:15px}.activity strong{font-size:16px;display:flex;align-items:center;gap:9px}.activity ha-icon{--mdc-icon-size:19px;width:19px;height:19px}.activity.charging strong{color:var(--ev-green)}.activity .helper{margin-left:28px;margin-top:4px}.actions{display:flex;gap:12px;margin-top:19px}.actions button{flex:1}.outlook .actions{margin-top:12px}.outlook .actions button{padding:10px 12px}.outlook .actions button:not(.primary){font-weight:400}.status-reason{margin-top:12px;font-size:13px;line-height:1.5;color:var(--ev-muted)}.chart-card{padding:18px 20px 15px}.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--ev-muted);font-size:11px;margin:13px 0 12px}.legend span{display:flex;gap:6px;align-items:center}.legend i{width:16px;height:3px;display:inline-block;background:var(--ev-accent)}.legend .target-key{height:0;border-top:2px dashed var(--ev-muted);background:transparent}.legend .rate-key{height:10px;background:var(--ev-accent);opacity:.4}.legend .charging-key{height:10px;background:var(--ev-green)}.legend .cost-key{background:var(--ev-green)}.chart-label{font-size:12px;color:var(--ev-muted);margin:8px 0 2px}.chart canvas{display:block;width:100%;height:142px}.chart[data-kind=soc] canvas{height:174px}.chart[data-kind=rates] canvas{height:100px}.chart[data-kind=cost] canvas{height:120px}.chart .empty{min-height:130px}.chart-card>.notice{margin-bottom:0}.empty{padding:28px 12px;color:var(--ev-muted);font-size:14px;line-height:1.6;text-align:center}.windows{margin-top:20px}.windows h2{font-size:20px}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;margin-top:14px}th{text-align:left;color:var(--ev-muted);font-size:12px;font-weight:500}th,td{padding:12px 9px;border-bottom:1px solid var(--ev-line);white-space:nowrap}tbody tr:last-child td{border-bottom:0}details{margin-top:12px}summary{cursor:pointer;color:var(--ev-accent);font-size:13px;min-height:36px;padding:8px 0}.foot{font-size:11px;color:var(--ev-muted);display:flex;gap:20px;justify-content:space-between;flex-wrap:wrap;margin-top:16px}.schedule-grid{display:grid;grid-template-columns:minmax(0,1.94fr) minmax(290px,1fr);gap:16px;align-items:start}.form-card{padding:20px 22px}.form-card h2{font-size:25px}.mode-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:20px 0}.mode-option{display:flex;align-items:start;gap:12px;padding:16px;text-align:left;min-height:104px;font-weight:400}.mode-option ha-icon{--mdc-icon-size:28px;width:28px;height:28px;margin-top:4px}.mode-option b{display:block;font-size:15px;margin-bottom:7px;line-height:1.3}.mode-option .helper{font-size:13px}.mode-option[aria-pressed=true]{border-color:var(--ev-accent);background:color-mix(in srgb,var(--ev-accent) 7%,transparent)}.mode-option[aria-pressed=true] ha-icon{color:var(--ev-accent)}.field{display:grid;grid-template-columns:minmax(150px,.9fr) minmax(0,1.1fr);gap:22px;border-top:1px solid var(--ev-line);padding:17px 0;align-items:start}.field-label{font-size:17px;font-weight:650;margin:0 0 7px}.field .helper{margin-top:7px}.field label{display:block}.field-input{min-width:0}input[type=number],input[type=datetime-local]{border:1px solid var(--ev-line);border-radius:6px;background:var(--ev-input);color:var(--ev-text);padding:11px 12px;min-height:44px;font-size:15px;width:100%;min-width:0}input:disabled{opacity:.45}.with-unit{display:flex;align-items:center;gap:9px}.with-unit span{white-space:nowrap;color:var(--ev-muted);font-size:13px}.target-number{max-width:145px}.target-number input{font-size:22px;padding:8px 12px}input[type=range]{width:100%;margin:18px 0 5px;accent-color:var(--ev-accent);min-height:24px}.range-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--ev-muted)}.toggle{display:flex;align-items:center;gap:10px;min-height:30px;font-size:14px;font-weight:400!important;margin-bottom:10px}.toggle input{appearance:none;flex-shrink:0;width:40px;height:23px;border-radius:20px;background:var(--ev-line);border:1px solid var(--ev-muted);position:relative;margin:0;cursor:pointer}.toggle input::after{content:'';width:17px;height:17px;position:absolute;left:2px;top:2px;border-radius:50%;background:var(--ev-muted)}.toggle input:checked{background:var(--ev-accent);border-color:var(--ev-accent)}.toggle input:checked::after{left:19px;background:var(--ev-button-text)}.speed{font-size:16px;font-weight:600;padding-top:2px}.form-actions{border-top:1px solid var(--ev-line);padding-top:20px;display:flex;gap:14px}.form-actions .primary{min-width:245px}.form-footer{min-height:22px;margin-top:10px}.message{font-size:13px;line-height:1.5;color:var(--ev-green)}.message.error{color:var(--ev-error)}.saved-plan h2{font-size:25px}.saved-plan .journey{margin-top:24px;margin-bottom:24px}.saved-plan .journey-item .value{font-size:30px}.saved-plan .journey-item.date .value{font-size:20px;letter-spacing:0}.saved-plan .journey-item::before{border-color:var(--ev-surface)}.saved-plan .journey-item.target::before{background:var(--ev-surface);border-color:var(--ev-muted)}.controller-tools{border-top:1px solid var(--ev-line);margin-top:18px;padding-top:14px}.controller-row{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:14px}.controller-row button{font-size:12px;padding:5px 10px;min-height:34px}.boost{width:100%;margin-top:14px}.saved-plan .helper.boost-note{margin-top:8px}.saved-plan .helper{font-size:14px;line-height:1.5}.saved-plan .journey{margin-top:30px;margin-bottom:30px}.saved-plan .journey-item{padding-bottom:32px}.saved-plan .journey-item:last-child{padding-bottom:0}.saved-plan .journey-item .value{font-size:32px}.saved-plan .journey-item.date .value{font-size:20px}.saved-plan .facts{margin:24px 0}.saved-plan .notice{padding:14px 16px;font-size:14px}.saved-plan .activity{padding-top:20px;margin-top:22px}.saved-plan .controller-tools{margin-top:20px;padding-top:20px}.saved-plan .boost{margin-top:22px}.resume{width:100%;margin-top:10px}.unavailable{max-width:650px;margin:45px auto;padding:30px}.unavailable h2{font-size:24px}.unavailable button{margin-top:20px}.full-notice{margin-top:0}button,select{touch-action:manipulation}
-:host([narrow]) .menu{display:block}
-@media(max-width:1150px){.overview-grid{grid-template-columns:minmax(270px,.9fr) minmax(0,1.5fr);gap:14px}.schedule-grid{grid-template-columns:minmax(0,1.7fr) minmax(270px,1fr)}.mode-options{gap:8px}.mode-option{padding:12px;display:block;min-height:128px}.mode-option ha-icon{margin:0 0 8px}.field{grid-template-columns:1fr 1.15fr;gap:14px}.form-actions .primary{min-width:0;flex:1}.fact{gap:12px}.outlook{padding-left:4px;padding-right:4px}}
-@media(max-width:900px){.overview-grid,.schedule-grid{grid-template-columns:1fr}.outlook{padding:0}.outlook .journey{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-left:0;margin:22px 0}.outlook .journey-item{padding:0 18px 0 0}.outlook .journey-item::before{display:none}.outlook .journey-item .value{font-size:32px}.outlook .journey-item.target .value{font-size:26px}.outlook .facts{display:grid;grid-template-columns:1fr 1fr;gap:0 24px}.outlook .fact{display:block}.outlook .fact dd{text-align:left;margin-top:4px}.outlook .actions{max-width:600px}.mode-option{display:flex;min-height:100px}.saved-plan .journey{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;border:0;padding:0}.saved-plan .journey-item{padding:0}.saved-plan .journey-item::before{display:none}}
-@media(max-width:600px){.menu{display:block}.shell-header{padding:14px 14px 0;gap:14px}.heading h1{font-size:22px}.clock{display:none}main{padding:16px 12px 22px}.tabs{gap:9px;padding-bottom:12px}.tabs button{min-height:42px}.surface{padding:17px 15px}.outlook .journey{gap:9px}.outlook .journey-item{padding-right:0}.outlook .journey-item .value{font-size:31px}.outlook .journey-item .label{font-size:12px}.outlook .journey-item .helper{font-size:11px}.outlook .journey-item.target .value{font-size:26px}.outlook .facts{gap:0 16px}.fact{font-size:13px}.actions{gap:8px}.actions button{font-size:12px;padding:9px}.legend{gap:10px;font-size:10px;margin-bottom:12px}.chart-card{padding:17px 12px}.chart canvas{height:130px}.chart[data-kind=soc] canvas{height:154px}h2{font-size:21px}.mode-options{grid-template-columns:1fr;margin:20px 0}.mode-option{min-height:75px;padding:12px 14px;gap:14px;align-items:center}.mode-option b{margin:0 0 3px}.mode-option ha-icon{margin:0}.field{grid-template-columns:1fr;gap:12px;padding:19px 0}.field-label{font-size:16px}.field .helper{font-size:12px}.form-card h2,.saved-plan h2{font-size:23px}.form-actions{gap:10px}.form-actions button{font-size:13px;padding:10px 12px}.saved-plan .journey{grid-template-columns:1fr;border-left:2px solid var(--ev-line);padding-left:19px}.saved-plan .journey-item{padding:0 0 18px 15px}.saved-plan .journey-item::before{display:block}.vehicle-select select{max-width:200px}input[type=datetime-local]{font-size:14px;padding:11px 8px}.windows th,.windows td{padding:11px 7px}.foot{font-size:10px}.notice{font-size:12px}}
-@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+:host{color-scheme:light;--bg:#EEF2F1;--soft:#EEF2F1;--card:#fff;--ink:#14211F;--muted:#4A5956;--seg:#DFE7E5;--past:#DFE7E5;--lift:#fff;--strong:#14211F;--on-strong:#fff;--line:#DCE4E2;
+  --blue:#1F5FCC;--fill:#1F5FCC;--here:#1D55B8;--tag:#17418F;--shade:#CFE0FB;--active:#9CBFF5;--calm:#A9B8B4;--teal:#00897B;--cheap:#CBE6E1;--cheap-key:#9FD3CB;--price:#D3DDDA;--off:#7C8E8A;--note:#DCE8FB;--note-button:#fff;--focus:#2F6FDB}
+:host([dark]){color-scheme:dark;--bg:#0F1817;--soft:#2A3836;--card:#1B2725;--ink:#EAF1EF;--muted:#A9B8B4;--seg:#263331;--past:#1F2B29;--lift:#465853;--strong:#EAF1EF;--on-strong:#14211F;--line:#33423F;
+  --blue:#6FA3F5;--fill:#356FD2;--here:#8DB4F7;--tag:#C3D8FC;--shade:#24416F;--active:#6FA3F5;--calm:#667874;--teal:#35B5A5;--cheap:#23574F;--cheap-key:#23574F;--price:#465853;--off:#667874;--note:#1D3257;--note-button:#36528A;--focus:#8DB4F7}
+:host{display:block;container-type:inline-size;min-height:100vh;min-height:100dvh;background:var(--bg);color:var(--ink);
+  font:400 16px/1.35 "${FONT}",system-ui,sans-serif;-webkit-text-size-adjust:100%;-webkit-font-smoothing:antialiased}
+*{box-sizing:border-box}
+.page{max-width:1240px;margin:0 auto;display:flex;flex-direction:column;gap:20px;min-height:100vh;min-height:100dvh;
+  padding:calc(24px + ${inset("top")}) calc(32px + ${inset("right")}) 32px calc(32px + ${inset("left")})}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer;min-height:44px;padding:0 16px;border-radius:12px;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+button:disabled{opacity:.35;cursor:default}button:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.q{color:var(--muted);font-weight:500}.sm{font-size:14px}.lead{font-size:18px}.ink{color:var(--ink)}
+.card{background:var(--card);border-radius:22px;padding:24px;min-width:0;display:flex;flex-direction:column;gap:16px}.big{gap:20px}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;min-height:160px;text-align:center;color:var(--muted);padding:24px}.empty.tall{min-height:392px}
+.top{display:flex;align-items:center;gap:12px}.menu{display:grid;place-items:center;width:44px;padding:0;flex:none}
+.controls{display:flex;gap:12px;margin-left:auto;position:relative;min-width:0}
+.seg{display:flex;gap:4px;padding:4px;background:var(--seg);border-radius:16px}.seg button{color:var(--muted);font-weight:600}.seg button[aria-pressed=true]{background:var(--lift);color:var(--ink);box-shadow:0 1px 3px #14211f26}
+.boost{min-height:52px;background:var(--strong);color:var(--on-strong);font-weight:600;border-radius:16px;display:flex;align-items:center;justify-content:center;gap:10px;flex:none}
+.boost.on{color:#fff;background:var(--fill);flex-direction:column;gap:0;line-height:1.2;font-variant-numeric:tabular-nums}.boost small{font-size:14px;font-weight:500}
+.row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}.head{align-items:flex-end;gap:16px}
+.reads{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px 36px;font-variant-numeric:tabular-nums}.reads span{display:flex;align-items:center;gap:8px;color:var(--muted);font-weight:500}
+.reads i,.key i{width:20px;height:4px;border-radius:2px;flex:none}.reads b{display:block;font-size:34px;font-weight:600;line-height:1.15}.reads .first{font-size:64px;font-weight:700;line-height:1;letter-spacing:-.03em}
+.side{display:flex;flex-wrap:wrap;align-items:center;gap:12px}.status{display:flex;align-items:center;gap:8px;font-weight:600;padding-right:8px}.status>i{width:14px;height:14px;border-radius:4px;flex:none}
+.soft{background:var(--soft);font-weight:600}.sq{width:44px;padding:0;background:var(--soft);font-size:22px;flex:none}.set{display:flex;align-items:center;gap:8px;min-height:44px}.reads .set{height:39px;min-height:0}.aim{min-width:74px}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;color:var(--muted)}.key span{display:flex;align-items:center;gap:8px}.last{margin-left:auto}
+.chart{display:grid;grid-template-columns:38px minmax(0,1fr);font-size:14px;color:var(--muted);font-variant-numeric:tabular-nums}.plot{position:relative;height:300px;touch-action:pan-y;user-select:none;-webkit-user-select:none}.lane{position:relative;height:72px;margin-top:16px}
+.chart svg{display:block;width:100%;height:100%;border-radius:12px}.chart path{vector-effect:non-scaling-stroke}.scale{position:relative}.scale span{position:absolute;left:0;transform:translateY(-50%)}
+.grid{stroke:var(--line);fill:none}.line{stroke-width:3.5;stroke-linejoin:round;fill:none}.dash{stroke:var(--ink);stroke-width:2;stroke-dasharray:6 5;fill:none}
+.tag{position:absolute;padding-left:8px;font-weight:600;white-space:nowrap;pointer-events:none;color:var(--tag)}.tag.ink{color:var(--ink)}.tag.soon{top:26px;color:var(--muted);font-weight:500}
+.cursor{position:absolute;top:0;bottom:0;border-left:2px solid var(--ink);pointer-events:none}.tip{position:absolute;top:8px;background:var(--strong);color:var(--on-strong);border-radius:12px;padding:10px 14px;pointer-events:none;white-space:nowrap;z-index:2;display:flex;flex-direction:column}
+.hours{position:relative;height:20px;margin-top:8px}.hours span{position:absolute;white-space:nowrap}
+.list>div{display:grid;grid-template-columns:minmax(0,1fr) auto 64px;align-items:center;gap:16px;padding:16px 0;border-top:1px solid var(--line);font-variant-numeric:tabular-nums}.list b{display:block;font-size:22px;font-weight:600}.list em{font-style:normal;text-align:right;color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px;font-variant-numeric:tabular-nums}.fig{display:flex;align-items:baseline;gap:8px}.fig b{font-size:40px;font-weight:700;line-height:1;letter-spacing:-.02em}
+.bars{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center}.bars strong{text-align:right}.bars i{display:block;height:18px;border-radius:6px;min-width:3px}
+.wk{gap:10px}.day{display:flex;align-items:center;gap:12px}.name{width:104px;flex:none;font-weight:600;text-align:left;padding:0}.l24{position:relative;flex:1;height:48px;background:var(--soft);border-radius:12px;overflow:hidden;padding:0;min-width:0}
+.l24 i{position:absolute;top:0;bottom:0;background:var(--cheap)}.l24 span{position:absolute;top:4px;bottom:4px;border-radius:9px;background:var(--fill);color:#fff;font-weight:600;display:grid;place-items:center;overflow:hidden}.l24 em{font-style:normal}
+.ruler{position:relative;flex:1;height:20px;font-size:14px;color:var(--muted)}.ruler span{position:absolute}.mid{transform:translateX(-50%)}
+.sw{padding:0;width:52px;flex:none;display:grid;place-items:center}.sw>i{display:block;width:52px;height:32px;padding:4px;border-radius:16px;background:var(--off);transition:background .15s}.sw>i>i{display:block;width:24px;height:24px;border-radius:50%;background:white;transition:transform .15s}.sw[aria-checked=true]>i{background:var(--fill)}.sw[aria-checked=true]>i>i{transform:translateX(20px)}
+.edit{display:flex;flex-wrap:wrap;align-items:center;gap:12px 28px;padding-top:16px;margin-top:6px;border-top:1px solid var(--line);min-height:61px}.edit>strong{font-size:18px;min-width:200px}.edge{display:flex;align-items:center;gap:6px;font-variant-numeric:tabular-nums}.edge b{font-size:22px;min-width:66px;text-align:center}
+.four{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}.temp{gap:10px;padding:20px}.temp b{font-size:32px;line-height:1.1;font-variant-numeric:tabular-nums}
+.alert{flex-direction:row;align-items:center;justify-content:space-between;background:#8A2F08;color:#fff;flex-wrap:wrap;gap:14px}.alert strong{font-size:20px;display:block}.fix{background:white;color:#8A2F08;font-weight:600}.alert button:focus-visible{outline-color:#fff}
+.toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--strong);color:var(--on-strong);border-radius:14px;padding:14px 18px;z-index:9;width:max-content;max-width:min(520px,calc(100% - 32px));font-weight:500}
+.foot{display:none}
+@container (max-width:980px){.four{grid-template-columns:repeat(2,minmax(0,1fr))}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.cards>:last-child{grid-column:1/-1}}
+@container (max-width:760px){
+  .page{gap:12px;padding:calc(12px + ${inset("top")}) calc(12px + ${inset("right")}) 0 calc(12px + ${inset("left")})}
+  .tabs,.minor,.long{display:none}.top{gap:4px}.controls{flex:1;gap:8px}.controls .seg{flex:1}.controls .seg button{flex:1;padding:0 6px}
+  .card{padding:18px;border-radius:18px}.head{gap:14px}.reads{gap:12px 24px}.reads .first{font-size:48px}.reads b{font-size:26px}.reads .set{height:30px}
+  .side{width:100%;justify-content:space-between}.side .seg button{padding:0 12px}.status{padding:0}.plot{height:230px}
+  .cards{grid-template-columns:minmax(0,1fr);gap:12px}
+  .four{gap:12px}.temp{padding:14px}.temp b{font-size:28px}.temp .sq{flex:1}
+  .day{gap:8px}.name{width:50px}.wk{padding:14px 12px 18px 14px}.edit>strong{flex:1 1 100%}.edge{flex:1;gap:2px}.edge b{font-size:20px;min-width:54px;flex:1}
+  .key{font-size:14px}.empty.tall{min-height:300px}
+  .foot{display:flex;position:sticky;bottom:0;z-index:4;margin:auto calc(-12px - ${inset("right")}) 0 calc(-12px - ${inset("left")});background:var(--card);border-top:1px solid var(--line);padding:6px 8px calc(6px + ${inset("bottom")})}
+  .foot button{flex:1;padding:0;min-height:56px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;font-size:14px;font-weight:600;color:var(--muted)}.foot button[aria-pressed=true]{color:var(--here)}
+  .toast{bottom:calc(88px + env(safe-area-inset-bottom,0px))}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.l24[aria-pressed=true]{box-shadow:inset 0 0 0 2px var(--ink)}
+.l24 .by,.l24[aria-pressed=true] .by{left:auto;top:0;bottom:0;width:4px;border-radius:0;background:var(--ink)}
+.l24 .none{background:none;color:var(--muted);font-weight:500;left:16px;display:flex;align-items:center}
+.l24 .past{background:var(--past);border-radius:0;top:0;bottom:0;left:0}
+.facts{display:grid;gap:10px;margin:0}.facts div{display:flex;justify-content:space-between;gap:12px}.facts dt{color:var(--muted);font-weight:500}.facts dd{margin:0;font-weight:700;text-align:right}
+.note{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px;padding:18px 24px;background:var(--note)}.note strong{display:block;font-size:18px}
+.note .soft{background:var(--note-button)}.mode{display:flex;flex-wrap:wrap;align-items:center;gap:12px 20px;padding-bottom:10px}
+.temp .set{min-height:44px}.read-only{min-height:44px;display:flex;align-items:center}
+.theme{width:52px;min-height:52px;padding:0;display:grid;place-items:center;flex:none;background:var(--seg);border-radius:16px}
+@container (max-width:760px){.controls .boost{padding:0 14px}}
+.by-line{stroke:var(--ink);stroke-width:2;fill:none}.name:disabled,.l24:disabled{opacity:1}
+.which{display:flex;align-items:center;gap:12px}.which select{font:inherit;font-weight:600;color:var(--ink);background:var(--card);border:0;border-radius:12px;min-height:44px;padding:0 12px;min-width:0;max-width:100%}
+.which select:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+@container (max-width:760px){.note{padding:16px 18px}.mode .seg{width:100%}.mode .seg button{flex:1;padding:0 4px}.wk .l24 .none{left:10px;font-size:14px}}
+@container (max-width:350px){.controls{gap:4px}.controls .boost{padding:0 8px}.controls .seg button{padding:0 4px}.menu{width:36px}.theme{width:44px}}
 `;
+
+/* ---------- The element ---------- */
+
+/** Change the page to match new markup, keeping focus and touches alive. */
+function morph(from, to) {
+  const [old, fresh] = [[...from.childNodes], [...to.childNodes]];
+  fresh.forEach((node, i) => {
+    const current = old[i];
+    if (!current) { from.append(node); return; }
+    if (current.nodeType !== node.nodeType || current.nodeName !== node.nodeName) { current.replaceWith(node); return; }
+    if (node.nodeType !== 1) {
+      if (current.data !== node.data) current.data = node.data;
+      return;
+    }
+    for (const { name } of [...current.attributes]) if (!node.hasAttribute(name)) current.removeAttribute(name);
+    for (const { name, value } of node.attributes) if (current.getAttribute(name) !== value) current.setAttribute(name, value);
+    morph(current, node);
+  });
+  old.slice(fresh.length).forEach((node) => node.remove());
+}
+
+let fontLoaded = false;
+function loadFont() {
+  if (fontLoaded || typeof FontFace === "undefined") return;
+  fontLoaded = true;
+  const face = new FontFace(FONT, `url(${new URL("figtree.woff2", import.meta.url)})`, { weight: "300 900", display: "swap" });
+  face.load().then((font) => document.fonts.add(font), () => { fontLoaded = false; });
+}
+
+function savedTheme() {
+  try {
+    const theme = localStorage.getItem(THEME_KEY);
+    return theme === "dark" || theme === "light" ? theme : null;
+  } catch { return null; }
+}
 
 class EVChargePanel extends HTMLElement {
   constructor() {
     super();
-    this.attachShadow({mode:'open'});
-    this._page = 'overview';
+    this._ui = { tab: "now", view: "chart", hover: null, problem: null, menuButton: false };
     this._groups = [];
     this._registry = null;
+    this._registryError = "";
     this._epoch = 0;
-    this._dirty = false;
-    this._busy = false;
-    this._message = '';
-    this._error = false;
-    this._drafts = new Map();
-    this.shadowRoot.addEventListener('click', event => this._click(event));
-    this.shadowRoot.addEventListener('input', event => this._input(event));
-    this.shadowRoot.addEventListener('change', event => this._change(event));
-    this.shadowRoot.addEventListener('keydown', event => {
-      if (event.target.getAttribute('role') !== 'tab' || !['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
-      event.preventDefault();
-      this._page = event.key === 'Home' ? 'overview' : event.key === 'End' ? 'schedule' : this._page === 'overview' ? 'schedule' : 'overview';
-      this._render();
-      this.shadowRoot.querySelector(`.tabs [data-page=${this._page}]`)?.focus();
+    this._changes = {};
+    this._sent = {};
+    const root = this.attachShadow({ mode: "open" });
+    root.innerHTML = `<style>${STYLE}</style><div></div>`;
+    this._body = root.lastElementChild;
+    root.addEventListener("click", (event) => this._click(event));
+    root.addEventListener("change", (event) => { if (event.target.matches("[data-controller]")) this._select(event.target.value); });
+    for (const name of ["pointerdown", "pointermove"]) root.addEventListener(name, (event) => this._scrub(event));
+    root.addEventListener("pointerout", (event) => {
+      if (this._ui.hover !== null && !event.relatedTarget?.closest?.("[data-plot]")) this._set({ hover: null });
     });
+    this._otherTab = (event) => { if (event.key === THEME_KEY) this._render(); };
   }
 
   connectedCallback() {
     this._connected = true;
     this._registry = null;
-    this._registryError = '';
-    this._refs = null;
-    this._resize = new ResizeObserver(() => this._queueCharts());
-    this._resize.observe(this);
+    this._registryError = "";
+    loadFont();
+    window.addEventListener("storage", this._otherTab);
+    // The chart starts at "now", so it has to move along between updates.
+    this._tick = setInterval(() => { if (!document.hidden) this._render(); }, MINUTE);
     this._connect();
     this._render();
   }
 
   disconnectedCallback() {
+    this._save();
     this._connected = false;
-    this._epoch++;
+    clearInterval(this._tick);
+    window.removeEventListener("storage", this._otherTab);
+    this._disconnect();
+  }
+
+  set hass(hass) {
+    const old = this._hass?.connection;
+    this._hass = hass;
+    this._updateMenuButton();
+    if (old && old !== hass?.connection) {
+      this._disconnect();
+      this._registry = null;
+      this._registryError = "";
+    }
+    this._connect();
+    this._refresh();
+  }
+
+  get hass() { return this._hass; }
+
+  set narrow(value) { this._narrow = value; this._updateMenuButton(); }
+
+  _updateMenuButton() {
+    const show = Boolean(this._narrow || this._hass?.dockedSidebar === "always_hidden");
+    if (show !== this._ui.menuButton) this._set({ menuButton: show });
+  }
+
+  /* ----- Finding the controllers ----- */
+
+  _disconnect() {
+    this._epoch += 1;
     this._loading = false;
     this._unsubscribe?.();
     this._unsubscribe = null;
@@ -67,50 +659,23 @@ class EVChargePanel extends HTMLElement {
     clearTimeout(this._registryTimer);
     this._registryTimer = null;
     this._registryRefreshPending = false;
-    this._resize?.disconnect();
-    cancelAnimationFrame(this._frame);
   }
-
-  set hass(value) {
-    const oldConnection = this._hass?.connection;
-    this._hass = value;
-    this.setAttribute('theme', value?.themes?.darkMode === false ? 'light' : 'dark');
-    if (oldConnection && oldConnection !== value?.connection) {
-      this._epoch++;
-      this._unsubscribe?.();
-      this._unsubscribe = null;
-      this._subscribedConnection = null;
-      this._subscriptionTask = null;
-      clearTimeout(this._registryTimer);
-      this._registryTimer = null;
-      this._registryRefreshPending = false;
-      this._registry = null;
-      this._registryError = '';
-      this._loading = false;
-    }
-    this._connect();
-    this._refresh();
-  }
-
-  get hass() { return this._hass; }
-  set narrow(value) { this.toggleAttribute('narrow',!!value); }
 
   async _connect() {
     if (!this._connected || !this._hass?.callWS || this._loading) return;
-    const connection = this._hass?.connection;
+    const { connection } = this._hass;
     const epoch = this._epoch;
     if (connection?.subscribeMessage && this._subscribedConnection !== connection) {
       this._subscribedConnection = connection;
       // Subscribe before the first snapshot so a registry change during the
       // request queues a fresh snapshot instead of disappearing in a race.
       this._subscriptionTask = Promise.resolve().then(() => connection.subscribeMessage(
-        () => this._scheduleRegistry(), {type:'subscribe_events',event_type:'entity_registry_updated'},
-      )).then(unsubscribe => {
+        () => this._scheduleRegistry(), { type: "subscribe_events", event_type: "entity_registry_updated" },
+      )).then((unsubscribe) => {
         if (!this._connected || epoch !== this._epoch) unsubscribe();
         else this._unsubscribe = unsubscribe;
       }).catch(() => {
-        // Ordinary state updates and manual discovery still work if this
-        // event subscription is unavailable. Retry on the next connection.
+        // State updates and the first discovery still work without this.
       });
     }
     await this._subscriptionTask;
@@ -124,7 +689,7 @@ class EVChargePanel extends HTMLElement {
     this._registryTimer = setTimeout(() => {
       this._registryTimer = null;
       this._loadRegistry();
-    },200);
+    }, 200);
   }
 
   async _loadRegistry() {
@@ -136,24 +701,23 @@ class EVChargePanel extends HTMLElement {
     this._loading = true;
     const epoch = this._epoch;
     try {
-      const registry = await this._hass.callWS({type:'config/entity_registry/list'});
+      const registry = await this._hass.callWS({ type: "config/entity_registry/list" });
       if (!this._connected || epoch !== this._epoch) return;
-      if (!Array.isArray(registry)) throw new Error('The entity registry response was invalid.');
+      if (!Array.isArray(registry)) throw new Error("The entity registry response was invalid.");
       this._registry = registry;
       const grouped = new Map();
       for (const item of registry) {
         if (item.platform !== DOMAIN || !item.config_entry_id || item.disabled_by) continue;
-        const key = KEYS.find(key => item.unique_id === `${item.config_entry_id}_${key}`);
+        const key = KEYS.find((name) => item.unique_id === `${item.config_entry_id}_${name}`);
         if (!key) continue;
-        if (!grouped.has(item.config_entry_id)) grouped.set(item.config_entry_id, {id:item.config_entry_id, entities:{}});
+        if (!grouped.has(item.config_entry_id)) grouped.set(item.config_entry_id, { id: item.config_entry_id, entities: {} });
         grouped.get(item.config_entry_id).entities[key] = item.entity_id;
       }
-      this._groups = [...grouped.values()].filter(group => group.entities.status);
-      this._registryError = '';
-      if (!this._groups.some(group => group.id === this._selected)) this._select(this._groups[0]?.id);
-      this._refs = null;
+      this._groups = [...grouped.values()].filter((group) => group.entities.status);
+      this._registryError = "";
+      if (!this._groups.some((group) => group.id === this._selected)) this._select(this._groups[0]?.id);
     } catch (error) {
-      if (epoch === this._epoch) this._registryError = error.message || String(error);
+      if (epoch === this._epoch) this._registryError = error?.message || String(error);
     } finally {
       if (epoch === this._epoch) {
         this._loading = false;
@@ -164,458 +728,220 @@ class EVChargePanel extends HTMLElement {
   }
 
   _select(id) {
-    if (this._selected) this._drafts.set(this._selected, {draft:this._draft,dirty:this._dirty});
+    this._save();
     this._selected = id;
-    const saved = this._drafts.get(id);
-    this._draft = saved?.draft || this._current();
-    this._dirty = saved?.dirty || false;
-    this._pending = null;
-    this._message = '';
-    this._error = false;
-    this._refs = null;
-    this._render();
+    this._changes = {};
+    this._sent = {};
+    this._refresh(true);
   }
 
-  _group() { return this._groups.find(group => group.id === this._selected); }
+  _group() { return this._groups.find((group) => group.id === this._selected); }
   _state(key) { return this._hass?.states?.[this._group()?.entities[key]]; }
-  _available(key) {
+  _zone() { return this._hass?.config?.time_zone || "UTC"; }
+  _can(key) {
     const state = this._state(key);
-    // HA buttons have the state "unknown" until first pressed.
-    return !!state && state.state !== 'unavailable' && (key === 'resume' || state.state !== 'unknown');
-  }
-  _zone() { return this._hass?.config?.time_zone || 'UTC'; }
-  _date(value, full = false) {
-    if (!Number.isFinite(instant(value))) return '—';
-    return new Intl.DateTimeFormat(this._hass?.locale?.language || 'en-GB', {
-      timeZone:this._zone(), ...(full ? {weekday:'short',day:'numeric',month:'short',timeZoneName:'short'} : {}),
-      hour:'2-digit',minute:'2-digit',hourCycle:'h23',
-    }).format(instant(value));
-  }
-  _local(value) {
-    if (!Number.isFinite(instant(value))) return '';
-    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
-      timeZone:this._zone(),year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23',
-    }).formatToParts(instant(value)).map(part => [part.type,part.value]));
-    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
-  }
-  _number(value, suffix = '', places = 0) { const n = numeric(value); return n === null ? '—' : `${n.toFixed(places)}${suffix}`; }
-  _money(value) { const n = numeric(value); return n === null ? '—' : new Intl.NumberFormat('en-GB',{style:'currency',currency:'GBP'}).format(n); }
-  _title(group = this._group()) {
-    const state = this._hass?.states?.[group?.entities.status];
-    return (state?.attributes?.friendly_name || 'EV Charge Controller').replace(/\s+Status$/i,'');
-  }
-  _current() {
-    return {mode:this._state('mode')?.state || 'cheap_top_up',target_percent:this._state('target_percent')?.state ?? '',
-      max_cheap_rate:this._state('max_cheap_rate')?.state ?? '',deadline:this._local(this._state('deadline')?.state),
-      hard_price_ceiling:this._state('hard_price_ceiling')?.state === 'on'};
-  }
-  _matches(data) {
-    const current = this._current();
-    return Object.entries(data).every(([key,value]) => key === 'config_entry_id' ||
-      (['mode','deadline','hard_price_ceiling'].includes(key) ? current[key] === value : numeric(current[key]) === value));
+    // A button's state is "unknown" until it is first pressed.
+    return Boolean(state) && state.state !== "unavailable" && (key === "resume" || state.state !== "unknown");
   }
 
+  /* ----- Drawing ----- */
+
+  /** Draw again when something this page shows has changed. */
   _refresh(force = false) {
     if (!this._hass) return;
-    const refs = KEYS.map(key => this._state(key)).concat([this._zone(),this._hass.locale?.language,this._hass.themes?.darkMode]);
-    if (!force && this._refs && refs.every((value,i) => value === this._refs[i])) return;
+    const refs = [...KEYS.map((key) => this._state(key)), this._zone(), this._hass.themes?.darkMode, this._selected];
+    if (!force && this._refs && refs.every((value, i) => value === this._refs[i])) return;
     this._refs = refs;
-    if (this._pending && this._matches(this._pending)) {
-      this._pending = null;
-      this._dirty = false;
-      this._message = 'Charging request saved.';
-    }
-    const current = this._current();
-    const settings = JSON.stringify(current);
-    if (!this._dirty) this._draft = current;
-    const theme = this.getAttribute('theme');
-    // Telemetry must not recreate focused form inputs or discard a draft.
-    if (!force && this._page === 'schedule' && this.shadowRoot.querySelector('.form-card') &&
-        this._available('status') && this._renderTheme === theme && (this._dirty || settings === this._settings)) {
-      this.shadowRoot.querySelector('.saved-plan').innerHTML = this._summary(true);
-      const a = this._state('status').attributes || {};
-      this.shadowRoot.querySelector('[data-live=speed]').textContent = `${this._number(a.current_amps,' A')} · ${this._number(a.power_kw,' kW',2)}`;
-      const cap = this.shadowRoot.querySelector('[data-live=cap]');
-      if (cap) cap.textContent = `Current battery ${this._number(a.soc,'%')} · Car limit ${this._number(a.car_limit,'%')}`;
-      this._feedback();
-      return;
-    }
-    this._settings = settings;
+    for (const key of Object.keys(this._sent)) if (this._confirmed(key)) this._forget(key);
     this._render();
   }
 
-  _notice(text, title = '', error = false) {
-    return text ? `<div class="notice ${error?'error':''}" role="status"><ha-icon icon="mdi:information"></ha-icon><div>${title?`<strong>${escapeHTML(title)}</strong>`:''}${escapeHTML(text)}</div></div>` : '';
+  _data() {
+    return readData((key) => this._state(key), this._changes, this._zone(), Date.now());
   }
-  _activity(a) {
-    const charging = a.observed_charging === true;
-    const title = charging ? 'Charging now' : a.observed_charging === false ? 'Not charging' : 'Charging feedback unavailable';
-    return `<div class="activity ${charging?'charging':''}"><strong><ha-icon icon="${charging?'mdi:circle':'mdi:circle-outline'}"></ha-icon>${title}</strong><p class="helper">${a.home===true?'At home':a.home===false?'Away':'Location unknown'} · ${a.connected===true?'Plugged in':a.connected===false?'Unplugged':'Connection unknown'}</p></div>`;
+
+  _waiting() {
+    if (this._registryError) return ["The controller couldn’t be loaded", this._registryError, true];
+    if (this._registry === null) return ["Loading…", "", false];
+    if (!this._group()) return ["No EV Charge Controller found", "Add it in Settings, under Devices & services.", true];
+    if (!this._can("status")) return ["Charging data is unavailable", "The controller is starting, or needs a look in Settings.", false];
+    return null;
   }
-  _condition(a) {
-    if (a.boost_until) return 'Boost is active. Forecasts show the saved price-based request; boost charging can differ.';
-    if (a.manual_hold_until) return `Manual hold until ${this._date(a.manual_hold_until,true)}. Forecast assumes control resumes.`;
-    if (this._state('monitoring_only')?.state === 'on') return 'Monitoring is on. The plan is shown, but charging won’t be switched on or off.';
-    if (this._state('automatic_control')?.state === 'off') return 'Automatic control is paused. Forecast assumes it resumes.';
-    if (a.managed_tariff === false) return 'Automatic charging is off for this tariff. Estimates show the saved request.';
-    if (a.home === false) return 'Forecast assumes the car is at home and plugged in for the charging windows.';
-    if (a.connected !== true) return 'Forecast applies if plugged in for the plan.';
-    return '';
+
+  _dark() {
+    const saved = savedTheme() ?? this._theme;
+    return saved ? saved === "dark" : this._hass?.themes?.darkMode ?? matchMedia("(prefers-color-scheme: dark)").matches;
   }
-  _coverage(data) {
-    return data.rates_warning ? 'Some prices are unavailable. Charging uses the available prices and the plan updates when more arrive.' : '';
-  }
-  _summary(schedule = false) {
-    const a = this._state('status')?.attributes || {};
-    const data = this._state('plan')?.attributes || {};
-    const mode = this._state('mode')?.state;
-    const target = mode === 'cheap_top_up' ? a.car_limit : a.requested_target;
-    const finish = data.forecast_completion;
-    const capped = numeric(a.car_limit) !== null && numeric(target) > numeric(a.car_limit);
-    const covered = numeric(data.forecast_soc) !== null && numeric(target) !== null && data.forecast_soc >= target;
-    const forecastNote = data.forecast_horizon_end ? `By ${this._date(data.forecast_horizon_end,true)}` : 'Waiting for forecast inputs';
-    const current = `<div class="journey-item"><div class="value">${this._number(a.soc,'%')}</div><div class="label">Current battery</div><div class="helper">${escapeHTML(MODES[mode]?.[0] || 'Saved request')}</div></div>`;
-    const forecast = `<div class="journey-item"><div class="value">${this._number(data.forecast_soc,'%')}</div><div class="label">Forecast battery</div><div class="helper">${escapeHTML(forecastNote)}</div></div>`;
-    const requested = `<div class="journey-item target"><div class="value">${this._number(target,'%')}</div><div class="label">${mode==='cheap_top_up'?'Car charge limit':'Requested target'}</div>${mode==='deadline'?`<div class="helper">Ready by ${escapeHTML(this._date(this._state('deadline')?.state,true))}</div>`:''}</div>`;
-    const saveJourney = `<div class="journey-item"><div class="value">${this._number(target,'%')}</div><div class="label">${mode==='cheap_top_up'?'Car charge limit':'Target battery'}</div></div>${forecast}${mode==='deadline'?`<div class="journey-item target date"><div class="value">${escapeHTML(this._date(this._state('deadline')?.state,true))}</div><div class="label">Ready by</div></div>`:''}`;
-    const targetWarning = mode !== 'cheap_top_up' && !capped && !covered && !finish && numeric(data.forecast_soc) !== null
-      ? this._notice(mode === 'deadline' ? 'Allow more time or increase your price limit.' : 'Increase your price limit or lower the target.','The full charge is not yet planned.') : '';
-    const capWarning = capped
-      ? this._notice(`The car limit is ${a.car_limit}%. Change it in Tesla or Tessie to permit the requested target.`,'Car limit is below your target.') : '';
-    const activity = this._activity(a);
-    const facts = `<dl class="facts"><div class="fact"><dt>Estimated remaining cost</dt><dd>${this._money(data.forecast_cost)}</dd></div>${finish?`<div class="fact"><dt>${capped?'Estimated car limit reached':'Estimated target reached'}</dt><dd>${escapeHTML(this._date(finish,true))}</dd></div>`:''}${!schedule?`<div class="fact"><dt>Current charging setting</dt><dd>${this._number(a.current_amps,' A')} · ${this._number(a.power_kw,' kW',2)}</dd></div><div class="fact"><dt>Current electricity rate</dt><dd>${a.price_valid?this._number(a.price_pence,'p/kWh',2):'Unavailable'}</dd></div>`:''}</dl>`;
-    const condition = this._condition(a);
-    if (schedule) return `<h2>Current saved plan</h2><div class="journey forecast-summary">${saveJourney}</div>${facts}${this._coverage(data)?this._notice('Charging uses the available prices. The plan updates when more arrive.','Some prices are unavailable.'):''}${capWarning}${condition?this._notice(condition):''}${activity}${this._controllerTools(true)}`;
-    return `<h2>Your charge outlook</h2><div class="journey forecast-summary">${current}${forecast}${requested}</div>${this._coverage(data)?this._notice('Charging uses the available prices. The plan updates when more arrive.','Some prices are unavailable.'):targetWarning}${capWarning}${facts}${condition?this._notice(condition):''}${activity}${this._state('status')?.state!=='Charging confirmed'?`<p class="status-reason">${escapeHTML(this._state('status')?.state)} · ${escapeHTML((a.reason||'').split(' Price coverage: ')[0])}</p>`:''}<div class="actions"><button class="primary" data-page="schedule">Adjust charging request</button><button data-action="automatic" ${!this._available('automatic_control')||this._busy?'disabled':''}>${this._state('automatic_control')?.state==='off'?'Resume automatic control':'Pause automatic control'}</button></div>${a.manual_hold_until?`<button class="resume" data-action="resume" ${!this._available('resume')||this._busy?'disabled':''}>Resume after manual change</button>`:''}`;
-  }
-  _controllerTools(includeBoost = false) {
-    const automatic = this._state('automatic_control')?.state;
-    const monitoring = this._state('monitoring_only')?.state;
-    const boost = this._state('boost')?.state === 'on';
-    const held = this._state('status')?.attributes?.manual_hold_until;
-    return `<div class="controller-tools"><div class="controller-row"><span>Automatic control <b>${automatic==='on'?'On':automatic==='off'?'Paused':'Unavailable'}</b></span><button data-action="automatic" ${!this._available('automatic_control')||this._busy?'disabled':''}>${automatic==='off'?'Resume':'Pause'}</button></div>${held?`<button class="resume" data-action="resume" ${!this._available('resume')||this._busy?'disabled':''}>Resume after manual change</button>`:''}${includeBoost?`<button class="boost" data-action="boost" ${!this._available('boost')||this._busy?'disabled':''}>${boost?'Cancel boost':'Boost now'}</button><p class="helper boost-note">${monitoring==='on'?'Monitoring is on, so Boost won’t start charging.':'Boost temporarily charges outside your schedule and price limit.'}</p>`:''}<details><summary>Controller options</summary><div class="controller-row"><span>Monitoring only <b>${monitoring==='on'?'On':monitoring==='off'?'Off':'Unavailable'}</b></span><button data-action="monitoring" ${!this._available('monitoring_only')||this._busy?'disabled':''}>${monitoring==='on'?'Turn off':'Turn on'}</button></div><p class="helper">Monitoring shows the plan without switching charging on or off.</p></details></div>`;
+
+  _set(changes) {
+    Object.assign(this._ui, changes);
+    this._render();
   }
 
   _render() {
     if (!this._hass) return;
-    const details = [...this.shadowRoot.querySelectorAll('details')].map(item => item.open);
-    const selected = this._group();
-    const header = `<header class="shell-header"><div class="heading"><button class="menu" data-action="menu" aria-label="Open Home Assistant sidebar"><ha-icon icon="mdi:menu"></ha-icon></button><div><h1>EV Charging</h1><div class="vehicle-select">${this._groups.length>1?`<label class="helper" for="controller">Controller</label><select id="controller" data-controller ${this._busy?'disabled':''}>${this._groups.map(group=>`<option value="${escapeHTML(group.id)}" ${group.id===this._selected?'selected':''}>${escapeHTML(this._title(group))}</option>`).join('')}</select>`:`<span class="vehicle">${escapeHTML(selected?this._title():'EV Charge Controller')}</span>`}</div></div></div><div class="clock">${this._state('status')?.last_updated?'Updated '+escapeHTML(this._date(this._state('status').last_updated,true)):''}</div><nav class="tabs" aria-label="EV Charging pages" role="tablist">${['overview','schedule'].map(page=>`<button role="tab" aria-selected="${page===this._page}" data-page="${page}">${page==='overview'?'Overview':'Schedule'}</button>`).join('')}</nav></header>`;
-    let content;
-    if (this._registryError) content = `<section class="surface unavailable"><h2>Could not load controllers</h2><p class="helper">${escapeHTML(this._registryError)}</p><button data-action="retry">Retry</button></section>`;
-    else if (this._registry === null) content = '<section class="surface unavailable"><h2>Loading EV Charging</h2><p class="helper">Loading your charging controls…</p></section>';
-    else if (!selected) content = '<section class="surface unavailable"><h2>No EV Charge Controller found</h2><p class="helper">Add or enable the integration under Settings → Devices & services. </p><button data-action="retry">Refresh controllers</button></section>';
-    else if (!this._available('status')) content = '<section class="surface unavailable"><h2>Charging data unavailable</h2><p class="helper">The controller is starting or unavailable. Check its integration under Settings → Devices & services.</p><button data-action="retry">Refresh controllers</button></section>';
-    else content = this._page === 'schedule' ? this._schedule() : this._overview();
-    this.shadowRoot.innerHTML = `<style>${STYLE}</style>${header}<main>${content}</main>`;
-    this._renderTheme = this.getAttribute('theme');
-    this.shadowRoot.querySelectorAll('details').forEach((item,i) => { item.open = details[i] || false; });
-    this._feedback();
-    this._queueCharts();
+    const waiting = this._waiting();
+    const dark = this._dark();
+    this.toggleAttribute("dark", dark);
+    const template = document.createElement("template");
+    template.innerHTML = pageView(waiting ? null : this._data(), {
+      ...this._ui, dark, waiting, selected: this._selected, can: (key) => this._can(key),
+      groups: this._groups.map(({ id, entities }) => ({ id, name: (this._hass.states?.[entities.status]?.attributes?.friendly_name || "EV Charge Controller").replace(/\s+Status$/i, "") })),
+    });
+    morph(this._body, template.content);
+    const select = this._body.querySelector("[data-controller]");
+    if (select) select.value = this._selected;
   }
 
-  _overview() {
-    const data = this._state('plan')?.attributes || {};
-    return `<div class="overview-grid"><section class="outlook">${this._summary()}</section><section class="surface chart-card"><h2>Battery and charging plan</h2><p class="helper">Times in ${escapeHTML(this._zone())}</p><div class="legend"><span><i class="target-key"></i>Target battery</span><span><i class="charging-key"></i>Planned charging</span></div>${[['soc','Battery level (%)'],['rates','Electricity price (p/kWh)'],['cost','Estimated remaining cost (£)']].map(([key,label])=>`<div class="chart" data-kind="${key}"><div class="chart-label">${label}</div><canvas data-chart="${key}" role="img" aria-label="${label}. Exact forecast values and prices are in the tables below."></canvas></div>`).join('')}<div class="message" role="status" data-feedback></div></section></div>${this._windows(data)}<footer class="foot"><span>Estimates assume the car stays plugged in at home.</span></footer>`;
+  _complain(problem) {
+    clearTimeout(this._complaint);
+    this._set({ problem });
+    this._complaint = setTimeout(() => this._set({ problem: null }), 6000);
   }
 
-  _intervals(data,key) {
-    return (Array.isArray(data[key])?data[key]:[]).slice(0,400).filter(item=>item&&typeof item==='object').map(item=>({...item,startMs:instant(item.start),endMs:instant(item.end),price:numeric(item.price_pence)})).filter(item=>Number.isFinite(item.startMs)&&item.endMs>item.startMs&&item.price!==null).sort((a,b)=>a.startMs-b.startMs);
-  }
-  _series(data) {
-    return (Array.isArray(data.forecast_series)?data.forecast_series:[]).slice(0,400).filter(item=>item&&typeof item==='object').map(item=>({time:instant(item.time),soc:numeric(item.soc),cost:numeric(item.cost)})).filter(item=>Number.isFinite(item.time)&&item.soc!==null&&item.cost!==null).sort((a,b)=>a.time-b.time);
-  }
-  _windows(data) {
-    const periods = this._intervals(data,'forecast_schedule');
-    const slots = this._chargingWindows(periods);
-    const rates = this._intervals(data,'rates');
-    const series = this._series(data);
-    return `<section class="surface windows"><h2>Upcoming charging windows</h2>${slots.length?`<div class="table-wrap"><table><thead><tr><th>Start time</th><th>End time</th><th>Duration</th><th>Average rate</th><th>Energy</th><th>Estimated cost</th></tr></thead><tbody>${slots.slice(0,5).map(slot=>this._slotRow(slot)).join('')}</tbody></table></div>${periods.length>slots.length||slots.length>5?`<details><summary>View all ${periods.length} charging periods</summary><div class="table-wrap"><table><thead><tr><th>Start</th><th>End</th><th>Duration</th><th>Rate</th><th>Energy</th><th>Estimated cost</th></tr></thead><tbody>${periods.map(slot=>this._slotRow(slot)).join('')}</tbody></table></div></details>`:''}`:'<p class="empty">No eligible published charging windows are currently forecast.</p>'}<details><summary>Prices and charge details</summary><p class="helper">${escapeHTML(this._state('status')?.attributes?.reason || '')}</p><dl class="facts"><div class="fact"><dt>Energy to add</dt><dd>${this._number(data.forecast_grid_energy_kwh,' kWh',1)}</dd></div><div class="fact"><dt>Energy not yet planned</dt><dd>${this._number(data.forecast_shortfall_kwh,' kWh',1)}</dd></div></dl>${rates.length?`<div class="table-wrap"><table><caption class="helper">Published electricity prices</caption><thead><tr><th>Start</th><th>End</th><th>Price</th></tr></thead><tbody>${rates.map(slot=>`<tr><td>${escapeHTML(this._date(slot.start,true))}</td><td>${escapeHTML(this._date(slot.end,true))}</td><td>${this._number(slot.price,'p/kWh',2)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="helper">No published prices available.</p>'}${series.length?`<div class="table-wrap"><table><caption class="helper">Battery and cost forecast values</caption><thead><tr><th>Time</th><th>Battery</th><th>Cost</th></tr></thead><tbody>${series.map(point=>`<tr><td>${escapeHTML(this._date(new Date(point.time).toISOString(),true))}</td><td>${this._number(point.soc,'%',1)}</td><td>${this._money(point.cost)}</td></tr>`).join('')}</tbody></table></div>`:''}</details></section>`;
-  }
-  _chargingWindows(periods) {
-    const windows = [];
-    for (const period of periods) {
-      const energy = numeric(period.grid_energy_kwh);
-      const cost = energy === null ? null : energy*period.price/100;
-      let window = windows.at(-1);
-      if (!window || window.endMs !== period.startMs) {
-        window = {...period,grid_energy_kwh:energy,cost};
-        windows.push(window);
-      } else {
-        window.end = period.end;
-        window.endMs = period.endMs;
-        window.grid_energy_kwh = window.grid_energy_kwh === null || energy === null ? null : window.grid_energy_kwh+energy;
-        window.cost = window.cost === null || cost === null ? null : window.cost+cost;
-        window.price = window.grid_energy_kwh ? window.cost/window.grid_energy_kwh*100 : null;
-      }
+  /* ----- Changes: shown at once, then kept until Home Assistant confirms them ----- */
+
+  _confirmed(key) {
+    const [state, value] = [this._state(key)?.state, this._changes[key]];
+    if (key === "mode") return state === value;
+    if (key === "deadline") {
+      const t = instant(state);
+      if (!has(t)) return false;
+      const { date, minute } = wall(t, this._zone());
+      return `${date}T${minuteText(minute)}` === value;
     }
-    return windows;
-  }
-  _slotRow(slot) {
-    const energy = numeric(slot.grid_energy_kwh);
-    const minutes = Math.round((slot.endMs-slot.startMs)/60000);
-    const duration = minutes >= 60 ? `${Math.floor(minutes/60)} h${minutes%60?` ${minutes%60} min`:''}` : `${minutes} min`;
-    return `<tr><td>${escapeHTML(this._date(slot.start,true))}</td><td>${escapeHTML(this._date(slot.end,true))}</td><td>${duration}</td><td>${this._number(slot.price,'p/kWh',2)}</td><td>${this._number(energy,' kWh',1)}</td><td>${this._money(energy===null?null:energy*slot.price/100)}</td></tr>`;
+    return typeof value === "boolean" ? (state === "on") === value : number(state) === value;
   }
 
-  _schedule() {
-    const d = this._draft || this._current();
-    this._draft = d;
-    const a = this._state('status')?.attributes || {};
-    const limited = d.mode !== 'deadline' || d.hard_price_ceiling;
-    return `<div class="schedule-grid"><section class="surface form-card"><h2>Plan your charge</h2><p class="muted">Choose how and when ${escapeHTML(this._title())} charges.</p><div class="mode-options" role="group" aria-label="Charging mode">${Object.entries(MODES).map(([mode,[label,helper,icon]])=>`<button class="mode-option" data-mode="${mode}" data-field="mode" aria-pressed="${d.mode===mode}" ${this._busy?'disabled':''}><ha-icon icon="${icon}"></ha-icon><span><b>${label}</b><span class="helper">${helper}</span></span></button>`).join('')}</div>${d.mode!=='cheap_top_up'?`<div class="field"><div><label class="field-label" for="target">Target battery</label></div><div class="field-input"><div class="with-unit target-number"><input id="target" data-field="target_percent" type="number" min="0" max="100" step="1" value="${escapeHTML(d.target_percent)}" ${this._busy?'disabled':''} required><span>%</span></div><input type="range" min="0" max="100" step="1" value="${escapeHTML(d.target_percent)}" aria-label="Target battery slider" data-target-slider ${this._busy?'disabled':''}><div class="range-labels" aria-hidden="true"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div><p class="helper" data-live="cap">Current battery ${this._number(a.soc,'%')} · Car limit ${this._number(a.car_limit,'%')}</p></div></div>`:`<div class="field"><div class="field-label">Battery limit</div><div><div class="speed">Car charge limit ${this._number(a.car_limit,'%')}</div><p class="helper">Cheap top-up charges below your price limit, up to the limit set in Tesla or Tessie.</p></div></div>`}${d.mode==='deadline'?`<div class="field"><div><label class="field-label" for="deadline">Ready by</label></div><div class="field-input"><input id="deadline" data-field="deadline" type="datetime-local" value="${escapeHTML(d.deadline)}" ${this._busy?'disabled':''} required><p class="helper">Time zone: ${escapeHTML(this._zone())}.</p></div></div>`:''}<div class="field"><div><label class="field-label" for="rate">${d.mode==='deadline'?'Price limit':'Maximum cheap rate'}</label><p class="helper">${d.mode==='deadline'?'Set a maximum price for this request (optional).':'Charge only when electricity is at or below this rate.'}</p></div><div class="field-input">${d.mode==='deadline'?`<label class="toggle"><input type="checkbox" data-field="hard_price_ceiling" ${d.hard_price_ceiling?'checked':''} ${this._busy?'disabled':''}>Limit price for this request</label>`:''}<div class="with-unit"><input id="rate" data-field="max_cheap_rate" type="number" min="-100" max="200" step="0.1" value="${escapeHTML(d.max_cheap_rate)}" ${!limited||this._busy?'disabled':''} required><span>p/kWh</span></div><p class="helper">${d.mode==='deadline'?'When off, higher prices can be used to meet your deadline. Turning this on may prevent reaching your target.':d.mode==='flexible'?'The planner selects published periods below this limit, without a deadline.':'Negative limits are supported for periods when you are paid to charge.'}</p></div></div><div class="field"><div><div class="field-label">Charging speed</div><p class="helper">Uses the current setting in Tesla or Tessie. Change amps there.</p></div><div class="speed" data-live="speed">${this._number(a.current_amps,' A')} · ${this._number(a.power_kw,' kW',2)}</div></div><div class="form-actions"><button class="primary" data-action="save" ${this._busy||this._pending?'disabled':''}>${this._busy?'Saving…':this._pending?'Waiting for settings…':'Save charging request'}</button><button data-action="reset" ${this._busy?'disabled':''}>Reset changes</button></div><div class="form-footer"><p class="helper" data-draft-note>${this._dirty?'Unsaved changes.':''}</p><div class="message" role="status" data-feedback></div></div></section><aside class="surface saved-plan">${this._summary(true)}</aside></div>`;
+  _forget(key) {
+    clearTimeout(this._sent[key]);
+    delete this._sent[key];
+    delete this._changes[key];
   }
 
-  _feedback() {
-    for (const element of this.shadowRoot.querySelectorAll('[data-feedback]')) {
-      element.textContent = this._message;
-      element.classList.toggle('error',this._error);
-    }
-    const note = this.shadowRoot.querySelector('[data-draft-note]');
-    if (note) note.textContent = this._dirty ? 'Unsaved changes.' : '';
-  }
-  _input(event) {
-    const input = event.target;
-    if (this._busy) return;
-    if (input.hasAttribute('data-target-slider')) {
-      this._draft.target_percent = input.value;
-      const number = this.shadowRoot.querySelector('[data-field=target_percent]');
-      if (number) number.value = input.value;
-    } else if (input.dataset.field && input.tagName === 'INPUT') {
-      this._draft[input.dataset.field] = input.type === 'checkbox' ? input.checked : input.value;
-      if (input.dataset.field === 'target_percent') {
-        const slider = this.shadowRoot.querySelector('[data-target-slider]');
-        if (slider) slider.value = input.value;
-      }
-    } else return;
-    this._dirty = true;
-    this._pending = null;
-    this._message = '';
-    this._error = false;
-    const save = this.shadowRoot.querySelector('[data-action=save]');
-    if (save) { save.disabled = false; save.textContent = 'Save charging request'; }
-    this._feedback();
-  }
-  _change(event) {
-    if (event.target.hasAttribute('data-controller') && !this._busy) this._select(event.target.value);
-    if (event.target.dataset.field === 'hard_price_ceiling') {
-      this._input(event);
-      const rate = this.shadowRoot.querySelector('[data-field=max_cheap_rate]');
-      if (rate) rate.disabled = !event.target.checked || this._busy;
-    }
-  }
-  _click(event) {
-    const button = event.target.closest('button');
-    if (!button || button.disabled) return;
-    if (button.dataset.page) {
-      this._page = button.dataset.page;
-      this._render();
-      return;
-    }
-    if (button.dataset.mode && !this._busy) {
-      this._draft.mode = button.dataset.mode;
-      this._dirty = true;
-      this._pending = null;
-      this._message = '';
-      this._render();
-      return;
-    }
-    switch (button.dataset.action) {
-      case 'menu': this.dispatchEvent(new CustomEvent('hass-toggle-menu',{bubbles:true,composed:true})); break;
-      case 'retry': this._registryError = ''; this._loadRegistry(); break;
-      case 'save': this._save(); break;
-      case 'reset': this._dirty=false; this._pending=null; this._draft=this._current(); this._message=''; this._render(); break;
-      case 'boost': this._switch('boost'); break;
-      case 'automatic': this._switch('automatic_control'); break;
-      case 'monitoring': this._switch('monitoring_only'); break;
-      case 'resume': this._action('button','press','resume','Resume requested.'); break;
-    }
-  }
-
-  async _save() {
-    if (this._busy || !this._available('status') || !this._group() || this._registryError) return;
-    const entry = this._selected;
-    const d = this._draft;
-    try {
-      if (!this._available('mode') || !(d.mode in MODES)) throw new Error('Charging mode is unavailable.');
-      const data = {config_entry_id:this._selected,mode:d.mode};
-      const max = numeric(d.max_cheap_rate);
-      if (max === null || max < -100 || max > 200) throw new Error('Cheap rate must be between −100 and 200p/kWh.');
-      if (!this._available('max_cheap_rate')) throw new Error('The cheap rate setting is unavailable.');
-      data.max_cheap_rate = max;
-      if (d.mode !== 'cheap_top_up') {
-        const target = numeric(d.target_percent);
-        if (!this._available('target_percent') || target === null || target < 0 || target > 100) throw new Error('Target battery must be between 0 and 100%.');
-        data.target_percent = target;
-      }
-      if (d.mode === 'deadline') {
-        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(d.deadline) || !this._state('deadline') || !this._available('hard_price_ceiling')) throw new Error('Choose a ready-by date and time, and check that the price limit control is available.');
-        data.deadline = d.deadline;
-        data.hard_price_ceiling = !!d.hard_price_ceiling;
-      }
-      this._busy = true;
-      this._pending = data;
-      this._message = '';
-      this._error = false;
-      this._render();
-      await this._hass.callService(DOMAIN,'set_request',data);
-      if (this._selected !== entry) return;
-      if (this._matches(data)) {
-        this._pending = null;
-        this._dirty = false;
-        this._draft = this._current();
-        this._message = 'Charging request saved.';
-      } else this._message = 'Request accepted; waiting for updated controller settings.';
-    } catch (error) {
-      if (this._selected !== entry) return;
-      this._pending = null;
-      this._error = true;
-      this._message = error.message || String(error);
-    } finally {
-      this._busy = false;
-      this._render();
-    }
-  }
-  async _switch(key) {
-    const on = this._state(key)?.state === 'on';
-    const message = key === 'boost' ? (on?'Boost cancellation requested.':this._state('monitoring_only')?.state==='on'?'Boost requested. Monitoring is on, so charging won’t start.':'Boost requested.') : 'Change requested.';
-    await this._action('switch',on?'turn_off':'turn_on',key,message);
-  }
-  async _action(domain, service, key, message) {
-    if (this._busy || this._registryError || !this._available(key)) return;
-    const id = this._group()?.entities[key];
-    const entry = this._selected;
-    if (!id) return;
-    this._busy = true;
-    this._message = '';
-    this._error = false;
+  _change(changes) {
+    for (const key of Object.keys(changes)) this._forget(key);
+    Object.assign(this._changes, changes);
     this._render();
+  }
+
+  /** Change the charging request. Saved in one go when the tapping stops. */
+  _edit(changes) {
+    this._change(changes);
+    clearTimeout(this._saving);
+    this._saving = setTimeout(() => this._save(), 700);
+  }
+
+  _save() {
+    clearTimeout(this._saving);
+    const waiting = REQUEST.filter((key) => this._changes[key] !== undefined && !this._sent[key]);
+    // "Ready by" means nothing without a time, so it waits for one.
+    if (!waiting.length || (this._changes.mode === "deadline" && !this._data().deadline)) return;
+    this._send(waiting, DOMAIN, "set_request", { config_entry_id: this._selected, ...Object.fromEntries(waiting.map((key) => [key, this._changes[key]])) });
+  }
+
+  async _send(keys, domain, service, data) {
+    const [group, asked] = [this._selected, keys.map((key) => [key, this._changes[key]])];
+    const each = (act) => {
+      if (this._selected !== group) return false;
+      const same = asked.filter(([key, value]) => this._changes[key] === value);
+      same.forEach(([key]) => act(key));
+      return same.length > 0 || !asked.length;
+    };
+    each((key) => { this._sent[key] = -1; });
     try {
-      await this._hass.callService(domain,service,{entity_id:id});
-      if (this._selected === entry) this._message = message;
-    } catch (error) {
-      if (this._selected === entry) {
-        this._error = true;
-        this._message = error.message || String(error);
-      }
-    } finally {
-      this._busy = false;
+      await this._hass.callService(domain, service, data);
+      each((key) => {
+        if (this._confirmed(key)) { this._forget(key); return; }
+        this._sent[key] = setTimeout(() => {
+          this._forget(key);
+          this._complain("Home Assistant didn’t confirm that change.");
+        }, 10000);
+      });
       this._render();
+    } catch (error) {
+      each((key) => this._forget(key));
+      this._complain(error?.message || "That didn’t reach Home Assistant. Try again.");
     }
   }
 
-  _queueCharts() {
-    cancelAnimationFrame(this._frame);
-    if (!this._connected || this._page !== 'overview') return;
-    this._frame = requestAnimationFrame(() => this._drawCharts());
+  /* ----- Taps ----- */
+
+  _click(event) {
+    const button = event.target.closest?.("[data-do]");
+    if (!button || button.disabled) return;
+    const { do: action, value, by } = button.dataset;
+    this[`_do_${action}`]({ value, by: Number(by) });
   }
-  _drawCharts() {
-    const data = this._state('plan')?.attributes || {};
-    const series = this._series(data), rates = this._intervals(data,'rates'), slots = this._intervals(data,'forecast_schedule');
-    const starts = [...series.map(point=>point.time),...rates.map(slot=>slot.startMs)];
-    const ends = [...series.map(point=>point.time),...rates.map(slot=>slot.endMs)];
-    if (!starts.length) {
-      for (const canvas of this.shadowRoot.querySelectorAll('canvas')) this._drawEmpty(canvas,'No electricity prices available');
-      return;
-    }
-    const start = Math.min(...starts), horizon = Math.max(...ends), span = Math.max(1800000,horizon-start);
-    const deadline = instant(this._state('deadline')?.state);
-    // A bounded empty region makes incomplete price coverage visible, without
-    // extending a battery/cost line past the actual forecast horizon.
-    const unknown = data.rates_complete === false;
-    const end = unknown ? horizon + Math.min(span*.2,Number.isFinite(deadline)&&deadline>horizon?deadline-horizon:span*.2) : horizon;
-    for (const canvas of this.shadowRoot.querySelectorAll('canvas')) {
-      const key = canvas.dataset.chart;
-      if ((key === 'rates' && !rates.length) || (key !== 'rates' && series.length < 2)) {
-        this._drawEmpty(canvas,key==='rates'?'No published prices available':'Waiting for battery and charging speed');
-        continue;
-      }
-      this._drawChart(canvas,key,{series,rates,slots,start,end,horizon,unknown});
-    }
+
+  _do_sidebar() { this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })); }
+  _do_tab({ value }) {
+    this._set({ tab: value, hover: null });
+    (this.ownerDocument.scrollingElement ?? this).scrollTo?.(0, 0);
   }
-  _context(canvas) {
-    const width = canvas.clientWidth, height = canvas.clientHeight;
-    if (!width || !height) return null;
-    const ratio = Math.min(window.devicePixelRatio || 1,2);
-    canvas.width = Math.round(width*ratio);
-    canvas.height = Math.round(height*ratio);
-    const ctx = canvas.getContext('2d');
-    ctx.scale(ratio,ratio);
-    const style = getComputedStyle(this);
-    const colour = name => style.getPropertyValue(`--ev-${name}`).trim();
-    ctx.font = `11px ${style.fontFamily}`;
-    ctx.lineWidth = 1;
-    return {ctx,width,height,colour};
+  _do_view({ value }) { this._set({ view: value, hover: null }); }
+  _do_retry() { this._registryError = ""; this._loadRegistry(); this._render(); }
+
+  _do_theme() {
+    this._theme = this._dark() ? "light" : "dark";
+    try { localStorage.setItem(THEME_KEY, this._theme); } catch { /* Storage is blocked: it lasts for this visit. */ }
+    this._render();
   }
-  _drawEmpty(canvas,text) {
-    const context = this._context(canvas);
-    if (!context) return;
-    const {ctx,width,height,colour} = context;
-    ctx.fillStyle = colour('muted');
-    ctx.textAlign = 'center';
-    ctx.fillText(text,width/2,height/2,Math.max(30,width-20));
-    canvas.setAttribute('aria-label',text);
+
+  _switch(key, on) {
+    if (!this._can(key)) return;
+    this._change({ [key]: on });
+    this._send([key], "switch", on ? "turn_on" : "turn_off", { entity_id: this._group().entities[key] });
   }
-  _drawChart(canvas,key,{series,rates,slots,start,end,horizon,unknown}) {
-    const context = this._context(canvas);
-    if (!context) return;
-    const {ctx,width,height,colour} = context;
-    const left = 38, right = 10, top = 10, bottom = 26;
-    const w = width-left-right, h = height-top-bottom;
-    const x = time => left + (time-start)/(end-start)*w;
-    const values = key==='rates'?rates.map(slot=>slot.price):series.map(point=>point[key]);
-    const min = key==='soc'?0:Math.min(0,...values), max = key==='soc'?100:Math.max(key==='cost'?.1:1,...values);
-    const y = value => top+(max-value)/(max-min)*h;
-    ctx.strokeStyle = colour('line');
-    ctx.fillStyle = colour('muted');
-    ctx.textAlign = 'right';
-    for (const value of [max,(max+min)/2,min]) {
-      const py = y(value);
-      ctx.beginPath(); ctx.moveTo(left,py); ctx.lineTo(width-right,py); ctx.stroke();
-      ctx.fillText(key==='cost'?value.toFixed(2):key==='soc'?`${Math.round(value)}%`:value.toFixed(1),left-7,py+4);
-    }
-    if (unknown && end > horizon) {
-      const hx = x(horizon);
-      ctx.save();
-      ctx.beginPath(); ctx.rect(hx,top,width-right-hx,h); ctx.clip();
-      ctx.strokeStyle = colour('line');
-      for (let px=hx-h;px<width+h;px+=9) { ctx.beginPath();ctx.moveTo(px,top+h);ctx.lineTo(px+h,top);ctx.stroke(); }
-      ctx.restore();
-      ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(hx,top);ctx.lineTo(hx,top+h);ctx.stroke();ctx.setLineDash([]);
-      if (key==='soc' && width>400) {
-        ctx.textAlign='center';ctx.fillStyle=colour('muted');
-        ctx.fillText('Prices not',hx+(width-right-hx)/2,top+h*.43);
-        ctx.fillText('published',hx+(width-right-hx)/2,top+h*.43+15);
-      }
-    }
-    if (key==='rates') {
-      ctx.fillStyle=colour('accent');ctx.globalAlpha=.4;
-      for (const slot of rates) ctx.fillRect(x(slot.startMs),Math.min(y(0),y(slot.price)),Math.max(1,x(slot.endMs)-x(slot.startMs)-1),Math.max(1,Math.abs(y(slot.price)-y(0))));
-      ctx.globalAlpha=1;ctx.fillStyle=colour('green');
-      for (const slot of slots) ctx.fillRect(x(Math.max(start,slot.startMs)),top+h-6,Math.max(1,x(Math.min(end,slot.endMs))-x(Math.max(start,slot.startMs))),6);
-    } else {
-      if (key==='soc') {
-        const a = this._state('status')?.attributes || {};
-        const target = numeric(this._state('mode')?.state==='cheap_top_up'?a.car_limit:a.requested_target);
-        if (target !== null && target >= 0 && target <= 100) {
-          ctx.strokeStyle=colour('muted');ctx.setLineDash([3,4]);ctx.beginPath();ctx.moveTo(left,y(target));ctx.lineTo(x(horizon),y(target));ctx.stroke();ctx.setLineDash([]);
-        }
-      }
-      ctx.strokeStyle=colour(key==='cost'?'green':'accent');ctx.lineWidth=2.3;ctx.beginPath();
-      series.forEach((point,i)=>{ if(i)ctx.lineTo(x(point.time),y(point[key]));else ctx.moveTo(x(point.time),y(point[key])); });
-      ctx.stroke();ctx.lineWidth=1;
-      const last = series.at(-1);
-      ctx.fillStyle=colour(key==='cost'?'green':'accent');ctx.beginPath();ctx.arc(x(last.time),y(last[key]),3,0,Math.PI*2);ctx.fill();
-    }
-    ctx.fillStyle=colour('muted');
-    const ticks = width<450?3:5;
-    for (let i=0;i<ticks;i++) {
-      const time = start + (horizon-start)*i/(ticks-1);
-      ctx.textAlign=i===0?'left':i===ticks-1?'right':'center';
-      ctx.fillText(this._date(new Date(time).toISOString()),x(time),height-6);
-    }
-    canvas.setAttribute('aria-label',`${key==='soc'?'Battery forecast':key==='cost'?'Remaining cost forecast':'Published electricity prices'} from ${this._date(new Date(start).toISOString(),true)} through ${this._date(new Date(horizon).toISOString(),true)}. ${unknown?'Hatched area has no published prices. ':''}Exact values are in the tables below.`);
+
+  _do_auto({ value }) {
+    const on = value === "true";
+    if (on !== this._data().auto) this._switch("automatic_control", on);
+  }
+
+  _do_toggle({ value }) {
+    const now = { boost: "boost", monitoring_only: "watch", hard_price_ceiling: "ceiling" }[value];
+    const on = !this._data()[now];
+    if (value === "hard_price_ceiling") this._edit({ [value]: on });
+    else this._switch(value, on);
+  }
+
+  _do_resume() { if (this._can("resume")) this._send([], "button", "press", { entity_id: this._group().entities.resume }); }
+
+  /** Asking again for the same target starts a finished request afresh. */
+  _do_again() { this._send([], DOMAIN, "set_request", { config_entry_id: this._selected, target_percent: this._data().target }); }
+
+  _do_mode({ value }) { if (value !== this._data().mode) this._edit({ mode: value }); }
+
+  _do_target({ by }) {
+    const { target } = this._data();
+    const next = by > 0 ? Math.floor(target / by) * by + by : Math.ceil(target / -by) * -by + by;
+    this._edit({ target_percent: Math.max(5, Math.min(100, next)) });
+  }
+
+  _do_rate({ by }) {
+    const { rate } = this._data();
+    this._edit({ max_cheap_rate: Math.max(-100, Math.min(200, Math.round((rate + by) * 10) / 10)) });
+  }
+
+  _do_day({ value }) {
+    const deadline = onDay(this._data(), value);
+    if (deadline) this._edit({ deadline });
+  }
+
+  _do_by({ by }) {
+    const deadline = laterBy(this._data(), by);
+    if (deadline) this._edit({ deadline });
+  }
+
+  /* ----- Reading the chart ----- */
+
+  _scrub(event) {
+    const plot = event.target.closest?.("[data-plot]");
+    if (!plot) return;
+    const area = plot.getBoundingClientRect();
+    this._set({ hover: Math.max(0, Math.min(0.9999, (event.clientX - area.left) / area.width)) });
   }
 }
 
-if (!customElements.get('ev-charge-panel')) customElements.define('ev-charge-panel',EVChargePanel);
+if (!customElements.get("ev-charge-panel")) customElements.define("ev-charge-panel", EVChargePanel);

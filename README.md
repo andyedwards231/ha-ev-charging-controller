@@ -12,9 +12,9 @@ A Home Assistant integration for tariff-aware EV charging using existing Octopus
 | Charge by deadline | Choose the cheapest published periods needed for a battery target and ready-by time. |
 | Flexible target | Reach and maintain a battery target using eligible cheap periods, without a deadline. |
 
-After installation through HACS and a Home Assistant restart, the integration registers an **EV Charging** panel in the sidebar at `/ev-charging`. It has Overview and Schedule tabs and discovers entities from the selected integration entry, including installations with more than one configured vehicle. No Lovelace YAML or manual dashboard setup is required. See [the dashboard guide](docs/dashboard.md).
+After installation through HACS and a Home Assistant restart, the integration registers an **EV Charging** panel in the sidebar at `/ev-charging`. It has Now and Plan pages and discovers entities from the selected integration entry, including installations with more than one configured vehicle. No Lovelace YAML or manual dashboard setup is required. See [the dashboard guide](docs/dashboard.md).
 
-Overview shows current battery and charging feedback, conditional battery and cost forecasts, published prices and charging windows. Schedule saves the mode, target, ready-by time, maximum cheap rate and hard ceiling together. It also shows the requested current reported by Tesla/Tessie; change current in the vehicle integration. Boost is a separate immediate action, with automatic pause, resume and monitoring controls alongside it.
+**Now** shows the battery, target, price and charger, with one chart of the next 24 hours: battery level, planned charging, ready-by time and published prices. **Plan** sets how to charge, the ready-by day and time, the target and the price limit. Changes save as you tap. Auto, Boost and a light or dark switch are at the top of both pages. Change charging current in the vehicle integration.
 
 Missing future prices leave a provisional plan using valid published intervals. It warns about incomplete coverage and replans as rates arrive. Unknown periods are never treated as free electricity. A target above the car's limit is reported without changing that limit.
 
